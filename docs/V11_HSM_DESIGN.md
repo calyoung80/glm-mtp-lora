@@ -44,8 +44,8 @@ hop k 输入: (mix_k, e(x_{t+k-1}))
 
 | # | 位置 | 改动 | 量 |
 |---|---|---|---|
-| 0 | scripts/v10/v10_hsm.py（**新文件**） | vendor `_mix_hidden_state_history`（§12a 溯源，偏差 ①②③）+ `_sched_p_own(k, sched, p_own)`（Fraction 精确调度）+ `hsm_enabled()` 旋钮解析 + `mix_hop_input()` 跳环包装（含零点门 2 短路与观测探针）+ `hsm_stats_line()` 仪表盘读取；torch-only、mcore import 带守卫 → 工作站 pytest 免装 mcore 可跑（§13 T1 的前提） | ~252 行（其中 ~54 行为上游原文） |
-| 1 | v10_trainer.py :411-412（`tv_w` 解析旁） | `from v10_hsm import hsm_enabled, hsm_stats_line, mix_hop_input`；`_hsm = hsm_enabled()` | +3 行 |
+| 0 | scripts/v10/v10_hsm.py（**新文件**） | vendor `_mix_hidden_state_history`（§12a 溯源，偏差 ①②③④）+ `_sched_p_own(k, sched, p_own)`（Fraction 精确调度）+ `hsm_enabled()` 旋钮解析 + `mix_hop_input()` 跳环包装（含零点门 2 短路与观测探针）+ `hsm_stats_line()` 仪表盘读取 + `register_hsm_rng_tracker()`（mcore :82-104 专用流 'mtp-hsm-rng'）+ `_npu_tracker_fork`/`_hsm_rng_context`（**偏差④，2026-12-01 PM 平台发现**：npu_shim 下 mcore fork() 空操作——所有流内抽签实为环境流推进，探针 a==amb2b 逐位铁证；NPU 上直驱 torch.npu set/get_rng_state 实现 fork 原语义，探针③五项全真）；torch-only、mcore import 带守卫 → 工作站 pytest 免装 mcore 可跑（§13 T1 的前提） | ~349 行（其中 ~54 行为上游原文） |
+| 1 | v10_trainer.py :411-412（`tv_w` 解析旁）+ :748-754（`model_parallel_cuda_manual_seed` 旁） | `from v10_hsm import hsm_enabled, hsm_stats_line, mix_hop_input`；`_hsm = hsm_enabled()`；注册专用 HSM RNG 流（dp_rank 取 `parallel_state.get_data_parallel_rank()`，失败回退 0；注册失败 rank-0 WARN 不静默） | +11 行 |
 | 2 | v10_trainer.py :488-495（`ids_k` roll 后、mtp 调用前） | `h_in = mix_hop_input(h_prev, dec, k, _hsm) if (_hsm is not None and k >= 2) else h_prev`；mtp 调用改传 `hidden_states=h_in` | +6 行 |
 | 3 | v10_trainer.py :472 / :586-589 / :636 / :644-645（TV 块内） | `step_ag` 初始化；重窗路径 nan 标记；a_greedy TP-gather 分块累加（镜像 chunked_masked_vocab_ce 模式）；`model._last_chain_agreedy = step_ag` | +~20 行 |
 | 4 | v10_trainer.py :1484-1490（rank-0 日志拼装） | `extra` 增 `" ag=..."` 与 `" hsm=..."` | +7 行 |
@@ -82,11 +82,11 @@ mtp_out = model.mtp(input_ids=ids_k, position_ids=pos_b,
 h_prev = d_k                                      # 链传播原样
 ```
 
-（`tp_group` 参数默认 None：本栈无 SP/CP 分片，无需 owner 切片；TP 一致性由 DP tracker fork 保证——T2.4 实证 4 跑 `rankuniform=1`。）
+（`tp_group` 参数默认 None：本栈无 SP/CP 分片，无需 owner 切片；TP 一致性由流种子保证——T2.4 实证 `rankuniform=1`。RNG = **专用流 'mtp-hsm-rng'**（mcore :82-104：seed = initial_seed+2^40+dp_rank，每 distinct-data rank 一条、可 checkpoint、与环境流隔离；trainer/harness 于 manual_seed 旁注册，`mix_hop_input` 注册后优先传名，未注册回退 DP 流）。**NPU 落地 = 偏差④**：npu_shim 下 mcore fork() 空操作（探针实证），vendored 函数在 NPU 宿主直驱 torch.npu set/get_rng_state 实现 fork 原语义（切换→抽签→回写推进态→恢复环境态，探针③五项全真）；其余宿主走上游 fork() 原样。）
 
 **v3 修订（2026-12-01 复用化——"不重复造轮子"）：**
 1. **核心混合逻辑 = mcore `_mix_hidden_state_history` 原文 vendor**（溯源 §12a），已记录偏差仅 3 处：① `p_newest` 调度偏置参数（None → 上游逐位等价）；② `num_older==1` 快路径（跳过 stack+gather，省 1.34G 峰值）；③ mcore import 守卫（无 mcore 环境回退 nullcontext + 本地 group shim——仅测试环境生效，生产零行为差异）。
-2. **RNG = mcore 自有机制直接复用，零新代码**：vendor 函数内建 `rng_tracker.fork(get_data_parallel_rng_tracker_name())`；本栈 (a) 训练器 :701 已调 `model_parallel_cuda_manual_seed(1234)` 初始化 tracker，(b) `npu_shim`（launch_ce_gate.py:40-48）已把 set_rng_state/manual_seed 补丁到 npu——TP 一致性 = mcore 原生保证（v2 的 CPU 生成器方案作废）。
+2. **RNG = mcore 自有机制 + 偏差④直驱**：vendor 函数内建 tracker fork；本栈 (a) 训练器 :743-744 已调 `model_parallel_cuda_manual_seed(1234)` 初始化 tracker，:748-754 注册 mcore :82-104 原样专用流 'mtp-hsm-rng'；(b) **平台发现（2026-12-01 PM 探针）**：npu_shim 下 mcore `fork()`/`_set_cuda_rng_state` 不切换生成器（所有流内抽签 = 环境流推进；`add()` 存储的状态倒是真实的）——vendored 函数在 NPU 宿主改直驱 `torch.npu set/get_rng_state`（fork 原语义，探针③验证流装载/推进/隔离/环境恢复全真），其余宿主保持上游 fork()。TP 一致性 = 同种子同流（v2 的 CPU 生成器方案作废）。
 3. **零垫行兜底 = 上游内建**（`invalid_locations` 检测 → 回退 newest）——v2 手搓守卫行删除。
 4. **跳 1 不混**：上游同款（首深度无混合）✓。
 
@@ -240,6 +240,7 @@ if _hsgd_on and torch.rand(1).item() < _hsgd_p:
 | T1.7 | 可复现 | 同种子两次调用 | 掩码逐位相同（manual_seed 重置法） |
 | T1.8 | 旋钮解析 | 三旋钮各合法/非法值 | 默认 (HSM=0, unif, 1.0)；非法 SCHED 与越界 P_OWN 直接抛 ValueError（不回退、不告警）；HSM=0 时不触其他旋钮 |
 | T1.9 | 尾区免疫（T2.5 下沉单元级） | `mix_hop_input`，{unif, esr, const 0.0/0.3}×k∈{2,3,5}，S=128 随机张量 | th 零垫尾（**末** k−1 行，目标 t+k−1 越界者）经上游 invalid-row 守卫回退 own：`h_in[-(k-1):]` == `h_prev` 对应行；输出全程无零行泄漏（.83 容器实测 9/9 ALL-PASS） |
+| T1.10 | RNG 流注册回退 | `register_hsm_rng_tracker`（无 tracker/未初始化环境） | 返回 False（幂等无操作）、`_HSM_RNG_READY` 保持 False、包装器仍走 vendored 默认流正常混合——CPU/pytest 零回归；注册成功路径由 .83 T2 harness 断言（.83 容器实测 10/10 ALL-PASS，2026-12-01 PM） |
 
 ### T2 集成零点门（判据终态 = .92 生产烟测；2026-12-01 已在 .83 die8-15/TP=8 先行执行代码级验证，实录 §13.1）
 
@@ -247,7 +248,7 @@ if _hsgd_on and torch.rand(1).item() < _hsgd_p:
 |---|---|---|---|---|
 | T2.1 | 零点门 1 | HSM=0，同窗跑 `_chain_ce_loss` | 与 tag `v106-attempt4-running` 逐位一致（结构保证 + 实测） | **PASS**：4 层随机初始化迷你模型上 tag↔v11a 逐位同（代码等价）；attempt4 真实轨迹对拍待 .92 |
 | T2.2 | 零点门 2 | HSM=1, SCHED=const, P_OWN=1.0 | **短路直返 `h_prev`**（§4b）→ 图结构全同：loss/ce/acc/tv 逐位复现 attempt4，内存零增量 | **PASS**：与 HSM=0 逐位同（含 ag）+ `hsm=1.00×4` 短路自证；attempt4 数值复现待 .92 真实权重 |
-| T2.3 | 零点门 3（真混烟测） | HSM=1, SCHED=unif, S=2048 小窗 | loss 有限、LoRA grad 有限非零、resv 预算内；各跳实测自产比例 ≈ (k−1)/k±0.03（记入日志） | **PASS**：loss 分化（13.892 vs 基线 13.852）、自产 0.50/0.67/0.75/0.82；**LoRA grad 有限非零未验**（迷你模型未装 LoRA）——待 .92 真实训练路径 |
+| T2.3 | 零点门 3（真混烟测） | HSM=1, SCHED=unif, S=2048 小窗 | loss 有限、LoRA grad 有限非零、resv 预算内；各跳实测自产比例 ≈ (k−1)/k±0.03（记入日志） | **PASS**：loss 分化（**13.908** vs 基线 13.852——偏差④复跑值，掩码真出 mtp-hsm-rng 种子流；修复前 13.892 为环境流伪影，§13.2）、自产 0.50/0.65/0.75/0.80 守律；**LoRA grad 有限非零未验**（迷你模型未装 LoRA）——待 .92 真实训练路径 |
 | T2.4 | TP 一致 | rank 间 loss 比对 | 逐位相同——专捕 npu_shim fork 路径失效模式；失败 → 报告 + 触发窗级硬币退化讨论，**不自动降级** | **PASS**：8-rank×4 跑 `rankuniform=1`（int64 位模式 allreduce）；16-rank 生产 parity 待 .92 |
 | T2.5 | 尾行免疫 | 掩码目标贴窗尾的窗口 | 尾 k−1 行 d_k 无 NaN/Inf（零向量不进 mtp 的回归） | **单元级 PASS**（T1.9）；窗口级 d_k NaN/Inf 待 .92 |
 | T2.6 | 重窗叠加 | 27166/107932/142799 路过 | resv ≤58G（§5 修正后预估 57.2G）；>58G 先报告 | 未执行——599G 真实 teacher 不入 .83，待 .92 |
@@ -303,3 +304,39 @@ NPU4-7 全空=我们所得；`glm-5.3-train` 泊 2 周提供本地房规范本�
 
 **遗留**：T2.7（负空间纯度）与 T3.1（a_greedy chunked vs dense 对拍）随 .92 落地补跑——前者需
 v10_chain_diag/eval 环境，后者在 S=2048/n≈32 时分块平凡成立、真分辨率在 128k。
+
+## 13.2 RNG 流审计与偏差④（2026-12-01 PM，社区对源复核触发）
+
+用户指令"看看现在的实现里有没有与社区不匹配的地方"触发的逐偏差对源审计，发现并修复两层：
+
+**第一层（调用侧）**：`mix_hop_input` 漏传 `rng_tracker_name`，抽签走 vendored 默认 DP 流；
+mcore 主循环 :2988 显式传专用流（:86-104 注册，seed = initial_seed+2^40+dp_rank，每
+distinct-data rank 一条、可 checkpoint、TP/CP 共享）。修复 = `register_hsm_rng_tracker()`
+原样移植 + trainer :748-754 / harness manual_seed 旁注册（HSM=1 时 harness 硬 assert，
+不静默回退）+ 包装器注册后优先传名。
+
+**第二层（平台，第一层修复暴露）**：修复后 t23_unif loss **逐位不变**（13.892289161682129）
+——专用流种子与 DP 种子必然不同，若 fork 真切流掩码必变。探针定位（`probe_rng_streams_83.py`，
+.83 单卡六判据）：**npu_shim 下 mcore `fork()` 是空操作**——所有流内抽签实为环境流顺序推进
+（fork 抽签 == 环境流续段，a==amb2b 逐位铁证；a≠dp_ref、b≠hsm_ref、环境态不恢复）。
+`tracker.add()` 存储的倒是真实分种子状态（shim 补丁过的 `torch.cuda.get_rng_state/manual_seed`，
+但 `add()` 的恢复步骤走同样空操作的 `_set_cuda_rng_state`，留副作用——被 harness :98 的
+`torch.manual_seed(1235)` 重播种抹掉，故此前所有运行仍逐位确定）。原语探针
+（`probe_rng_primitive_83.py`）：`torch.npu.set_rng_state` 精确恢复序列（s2==s3 逐位）。
+
+**修复（偏差④，`3568199`）**：`_npu_tracker_fork` = fork() 原语义直驱 `torch.npu set/get_rng_state`
+（切换→抽签→回写推进态→恢复环境态）；`_hsm_rng_context(name)` 统一解析（tracker 未初始化→
+nullcontext 同上游；NPU→直驱；其余 mcore 宿主→上游 fork() 原样；未知流名 raise 同上游）。
+出厂路径探针（`probe_rng_shipped_83.py`）五项全真：流装载（a==hsm1）/ 推进不重置（c==hsm2）/
+DP 回退可用（b==dp1）/ 环境恢复（amb2==amb2b）/ 流隔离（a≠b）。
+
+**修复后全门复跑（同 rig 同参数）**：T1 10/10（T1.10 新增：注册回退语义）；GATE-1/GATE-2
+t2_rediff 正式判决 PASS（tag/v11a-HSM0/const1.0 三者 loss 逐位 13.851648330688477）；
+**t23_unif loss 变为 13.907706260681152**（掩码真正来自 mtp-hsm-rng 种子流——与修复前
+13.892289161682129 的差异即环境流伪影的实证），自产 0.50/0.65/0.75/0.80 守 (k−1)/k±0.03，
+rankuniform 4/4。驱动器 `run_t2_gates.sh` 内置 strip 补剥 `tree=`（与 t2_rediff 对齐，
+消除假 FAIL-DIFF 打印；正式判决以 t2_rediff 为准）。
+
+**对 attempt4（在跑）的影响评估**：v10 树内 `fork()` 消费者仅 v10_hsm（grep 实证）；attempt4
+tag 无 HSM 代码、模型 dropout=0——运行中的训练零影响。shim 级修复（让 mcore 原生 fork 在
+NPU 全局生效）留待 cp500 后统一评估，不在本分支范围。
