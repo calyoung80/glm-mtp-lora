@@ -340,3 +340,10 @@ rankuniform 4/4。驱动器 `run_t2_gates.sh` 内置 strip 补剥 `tree=`（与 
 **对 attempt4（在跑）的影响评估**：v10 树内 `fork()` 消费者仅 v10_hsm（grep 实证）；attempt4
 tag 无 HSM 代码、模型 dropout=0——运行中的训练零影响。shim 级修复（让 mcore 原生 fork 在
 NPU 全局生效）留待 cp500 后统一评估，不在本分支范围。
+
+**代码复审补强（`f8cbd1d`，2026-12-01 用户复审触发）**：`_npu_tracker_fork` 原用无 device 参数的
+`torch.npu.get/set_rng_state`（作用于 current_device），而抽签 `torch.rand(device=...)` 指定设备——
+单卡/rank 下恰好一致（探针实证），但属隐式不变量，一旦违反即重演 fork 空操作。修复 = device
+线程穿透（`_mix → _hsm_rng_context → _npu_tracker_fork`），get/set_rng_state 全 device 限定
+（`probe_rng_device_83.py`：device 限定恢复逐位正确 a2==a3）。复跑 t23 loss 逐位不变
+（13.907706260681152）、GATE-1/2 PASS、rankuniform 4/4——对本配置是严格 no-op，仅消除隐患。
