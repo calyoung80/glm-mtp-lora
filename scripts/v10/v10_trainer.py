@@ -405,6 +405,11 @@ def _chain_ce_loss(model, batch, cfg):
     K = int(os.environ.get("GLM53_V10_MTP_STEPS", "5"))
     beta = float(os.environ.get("GLM53_V10_BETA", "0.6"))
     tv_w = float(os.environ.get("GLM53_V10_TV_W", "0"))
+    # ---- V11a HSM (docs/V11_HSM_DESIGN.md §3): input-state mixing knobs.
+    # _hsm None (HSM=0) -> gate 1: the hop loop below never enters the mix
+    # branch, h_in is h_prev — attempt4 bit-identity is structural.
+    from v10_hsm import hsm_enabled, hsm_stats_line, mix_hop_input
+    _hsm = hsm_enabled()            # None | (sched, p_own)
     assert K >= 1 and K <= 8, f"GLM53_V10_MTP_STEPS out of range: {K}"
     ids_b = batch["input_ids"]                       # [B, S]
     pos_b = batch["position_ids"]
@@ -464,7 +469,7 @@ def _chain_ce_loss(model, batch, cfg):
     try:
         denom = sum(beta ** j for j in range(K))
         loss = None
-        step_ce, step_acc, step_tv = [], [], []
+        step_ce, step_acc, step_tv, step_ag = [], [], [], []
         mask_all = batch.get("loss_mask")                # [B, S] bool or None
         # ---- masked-row SELECTION (V10.4 full-length 128k rows, user
         # directive 2026-11-24): only ~1% of positions are trainable
@@ -480,8 +485,14 @@ def _chain_ce_loss(model, batch, cfg):
         row_sel = mask_all is not None and ids_b.shape[0] == 1
         for k in range(1, K + 1):
             ids_k = torch.roll(ids_b, shifts=-(k - 1), dims=-1)
+            # ---- V11a HSM (§4): hop-k input mixing — two-candidate pool
+            # {own h_prev, teacher-aligned dec[t+k-1]}. k=1 no-mix (upstream
+            # convention); HSM=0 never enters (gate 1); const P_OWN=1.0
+            # short-circuits to h_prev inside (gate 2, structural).
+            h_in = mix_hop_input(h_prev, dec, k, _hsm) \
+                if (_hsm is not None and k >= 2) else h_prev
             mtp_out = model.mtp(input_ids=ids_k, position_ids=pos_b,
-                                hidden_states=h_prev, attention_mask=None,
+                                hidden_states=h_in, attention_mask=None,
                                 inference_params=None,
                                 embedding=model.embedding)
             d_k = torch.chunk(mtp_out, 1 + cfg.mtp_num_layers,
@@ -572,6 +583,10 @@ def _chain_ce_loss(model, batch, cfg):
                     # tv_k already computed inside the chunk loop above
                     # (teacher rows loaded once, sliced per chunk)
                     pass
+                    # V11a a_greedy: heavy windows mark ag=nan — teacher
+                    # logits there live inside the CE chunk loop, out of
+                    # dashboard scope (§7 note; ~6/500 windows)
+                    step_ag.append(float("nan"))
                 else:
                     from v10_diag import chunked_vocab_tv
                     # ---- 2026-11-30 OOM fix (V10_TRAIN §10.5.5): teacher
@@ -594,6 +609,31 @@ def _chain_ce_loss(model, batch, cfg):
                                 else mref
                             msk = mask if mask_all is not None else None
                     tv_k = chunked_vocab_tv(mref.contiguous(), lg, msk)
+                    # ---- V11a a_greedy (§7): teacher-argmax vs draft-argmax
+                    # agreement over the same rows — the greedy-serving judge
+                    # (K-bar temperature=0 training-side predictor). Mirrors
+                    # chunked_masked_vocab_ce's TP-gather acc pattern
+                    # (no_grad, chunked, metrics only).
+                    import torch.distributed as _dist
+                    _gath = None
+                    if _dist.is_initialized():
+                        from megatron.core import tensor_parallel as _tpm
+                        _gath = \
+                            _tpm.gather_from_tensor_model_parallel_region
+                    _agc = _agn = 0
+                    for _s0 in range(0, lg.shape[0], 128):
+                        _lm = mref[_s0:_s0 + 128].contiguous()
+                        _ld = lg[_s0:_s0 + 128].detach().contiguous()
+                        with torch.no_grad():
+                            if _gath is not None:
+                                _lm = _gath(_lm)
+                                _ld = _gath(_ld)
+                            _eq = _lm.argmax(-1) == _ld.argmax(-1)
+                            if msk is not None:
+                                _eq = _eq & msk[_s0:_s0 + 128]
+                            _agc += int(_eq.sum())
+                            _agn += int(_eq.numel())
+                    step_ag.append(_agc / max(_agn, 1))
                 loss = loss + tv_w * w_k * tv_k
                 step_tv.append(float(tv_k.detach()))
             h_prev = d_k
@@ -601,6 +641,8 @@ def _chain_ce_loss(model, batch, cfg):
         model._last_chain_acc = step_acc
         if step_tv:
             model._last_chain_tv = step_tv
+        if step_ag:
+            model._last_chain_agreedy = step_ag
         # single-step reference (legacy diag continuity): step-1 CE ≈ draft CE
         model._last_draft_ce = step_ce[0]
         model._last_main_ce = None
@@ -1437,6 +1479,15 @@ def main():
                 tv = getattr(model, "_last_chain_tv", None)
                 if tv:
                     extra += " tv=" + "/".join(f"{v:.3f}" for v in tv)
+            # V11a §7 dashboard: ag = teacher-argmax greedy judge; hsm =
+            # observed per-hop own-fractions (empty when HSM off)
+            ag = getattr(model, "_last_chain_agreedy", None)
+            if ag:
+                extra += " ag=" + "/".join(f"{v:.3f}" for v in ag)
+            from v10_hsm import hsm_stats_line
+            _hs = hsm_stats_line()
+            if _hs:
+                extra += " hsm=" + _hs
             batch_s = batcher_state["last"]["input_ids"].shape[1]
             print(f"[v10-trainer {_stamp()}] step {step}/{args.max_steps} "
                   f"loss={loss_val:.4f} ({dt:.1f}s, {args.batch_size * batch_s / dt:.0f} tok/s) "
