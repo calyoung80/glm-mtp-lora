@@ -14,7 +14,7 @@ megatron/core/models/multi_token_prediction.py `_mix_hidden_state_history`
 (:107-160 there, d38c287 lineage). The container's mcore 0.18.2 tree has no
 `mtp_hsm` — vendoring is the only reuse form (§12a).
 
-Documented deltas from upstream — exactly three (§4 v3 revision):
+Documented deltas from upstream — exactly four (§4 v3 revision):
   1. p_newest: Optional[float] kwarg. None keeps the upstream draw law
      bit-identical (torch.randint over older+newest, same RNG consumption);
      set, it is a Bernoulli bias toward newest with the remainder uniform
@@ -29,19 +29,30 @@ Documented deltas from upstream — exactly three (§4 v3 revision):
      uninitialized -> the upstream nullcontext branch, and the pg helpers
      degrade to single-owner. Test-env only: with mcore present the
      upstream path runs verbatim (zero production behavior change).
+  4. NPU rng-context override: under npu_shim, mcore's fork() cannot
+     switch generator states — every tracker.fork() draws from the
+     AMBIENT stream (probe_rng_streams_83.py 2026-12-01: fork draws ==
+     the ambient continuation, a==amb2b; no stored seed is installed).
+     tracker.add() does store real seeded states (shimmed
+     torch.cuda.get_rng_state/manual_seed), so on NPU hosts the vendored
+     fn drives torch.npu set/get_rng_state directly with fork()'s exact
+     semantics (switch -> draw -> write advanced state back -> restore
+     ambient; probe_rng_primitive_83.py verifies the primitive restores
+     sequences bitwise). Non-NPU mcore hosts keep the upstream fork().
 
 RNG (mcore-faithful, upstream :82-104): draws run on the dedicated,
 checkpointable 'mtp-hsm-rng' stream — seed = initial_seed + 2^40 +
 dp_rank, one per distinct-data rank; TP/CP peers share it, isolated
-from the DP stream. register_hsm_rng_tracker() creates it beside
+from the ambient stream. register_hsm_rng_tracker() creates it beside
 model_parallel_cuda_manual_seed (trainer/harness); mix_hop_input
 prefers it when registered. Unregistered hosts fall back exactly as
-before (mcore-less -> nullcontext; mcore-without-registration -> the
-DP stream). npu_shim routes add/fork to NPU (T2.4 verifies at rank
-level).
+before (mcore-less -> nullcontext; otherwise the DP stream). On NPU
+the fork is driven directly (delta 4): npu_shim breaks mcore's
+_set_cuda_rng_state, so the vendored fn switches states via
+torch.npu set/get_rng_state — probe-verified bitwise.
 """
 import os
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from fractions import Fraction
 
 import torch
@@ -122,6 +133,53 @@ def register_hsm_rng_tracker(initial_seed, dp_rank=0):
         return False
 
 
+def _npu_available():
+    try:
+        return torch.npu.is_available()
+    except Exception:
+        return False
+
+
+@contextmanager
+def _npu_tracker_fork(tracker, name):
+    """mcore fork() semantics on working NPU primitives (delta 4).
+
+    switch -> draw -> write the advanced state back -> restore the
+    ambient state. mcore's own fork() no-ops under npu_shim
+    (probe_rng_streams_83.py 2026-12-01: every fork drew the ambient
+    continuation, a==amb2b), while tracker.add() stores real seeded
+    states through the shimmed torch.cuda.get_rng_state/manual_seed.
+    Driving torch.npu set/get_rng_state directly restores the upstream
+    stream contract on this platform.
+    """
+    orig = torch.npu.get_rng_state()
+    torch.npu.set_rng_state(tracker.states_[name])
+    try:
+        yield
+    finally:
+        tracker.states_[name] = torch.npu.get_rng_state()
+        torch.npu.set_rng_state(orig)
+
+
+def _hsm_rng_context(rng_tracker_name):
+    """Resolve the vendored mix's draw context (upstream fork law).
+
+    Uninitialized tracker (CPU pytest, pre-init) -> nullcontext, as
+    upstream. NPU hosts -> _npu_tracker_fork (delta 4: the platform's
+    fork is a no-op). Other mcore hosts -> upstream fork() verbatim.
+    Unknown stream name raises, exactly like upstream fork().
+    """
+    tracker = _rng_tracker()
+    if not tracker.is_initialized():
+        return nullcontext()
+    name = rng_tracker_name or _dp_tracker_name()
+    if name not in tracker.get_states():
+        raise Exception(f"cuda rng state {name} is not added")
+    if _npu_available():
+        return _npu_tracker_fork(tracker, name)
+    return tracker.fork(name)
+
+
 def _mix_hidden_state_history(
     older_hidden_states,            # [num_older, S, B, H]
     newest_hidden_state,            # [S, B, H]
@@ -153,12 +211,7 @@ def _mix_hidden_state_history(
     sequence_owner_rank = (context_parallel_rank * sequence_parallel_size
                            + sequence_parallel_rank)
 
-    rng_tracker = _rng_tracker()
-    rng_context = (
-        rng_tracker.fork(rng_tracker_name or _dp_tracker_name())
-        if rng_tracker.is_initialized()
-        else nullcontext()
-    )
+    rng_context = _hsm_rng_context(rng_tracker_name)
     draw_shape = (1, sequence_owner_count * sequence_length, batch_size, 1)
     device = newest_hidden_state.device
     with rng_context:
