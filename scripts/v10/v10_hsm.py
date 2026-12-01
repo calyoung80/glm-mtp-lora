@@ -1,0 +1,250 @@
+#!/usr/bin/env python
+"""V11a HSM (hidden-state mixing) — vendor + schedule + knobs.
+
+Design contract: docs/V11_HSM_DESIGN.md (v3, reuse-first; section refs §n).
+Production geometry (§2/§4): two-candidate pool per hop k>=2 —
+    older  = teacher-aligned state dec[t+k-1] (slice + zero-pad tail; the
+             zero rows fall back to newest via the upstream built-in guard)
+    newest = the chain's own h_prev = d_{k-1}
+Negative space (§3): diag/eval paths never enter this module — they measure
+serving geometry.
+
+Vendored from Megatron-LM main
+megatron/core/models/multi_token_prediction.py `_mix_hidden_state_history`
+(:107-160 there, d38c287 lineage). The container's mcore 0.18.2 tree has no
+`mtp_hsm` — vendoring is the only reuse form (§12a).
+
+Documented deltas from upstream — exactly three (§4 v3 revision):
+  1. p_newest: Optional[float] kwarg. None keeps the upstream draw law
+     bit-identical (torch.randint over older+newest, same RNG consumption);
+     set, it is a Bernoulli bias toward newest with the remainder uniform
+     over the older states. The §4b schedule rides on this knob; the vendor
+     core math (invalid-row guard / gather / where) is untouched.
+  2. num_older==1 fast path: our pool always has a single older candidate,
+     so the [1,S,B,H] stack-gather (+index expand transient, 1.34G at
+     S=131072) collapses to a direct where(). Upstream-equivalent by
+     clamp_max(0)==0 -> gather == older[0] (T1.1 asserts the identity).
+  3. mcore import guard: tensor_parallel resolves lazily; on mcore-less
+     hosts (workstation CPU pytest, §13 T1) the rng tracker stub reports
+     uninitialized -> the upstream nullcontext branch, and the pg helpers
+     degrade to single-owner. Test-env only: with mcore present the
+     upstream path runs verbatim (zero production behavior change).
+
+RNG: zero new seeds (§4 v3 rev 2, HSM_SEED retired). The vendor fn forks
+mcore's DP rng tracker; the trainer initializes it
+(model_parallel_cuda_manual_seed) and npu_shim routes it to NPU. TP
+consistency is mcore-native (T2.4 verifies at rank level).
+"""
+import os
+from contextlib import nullcontext
+from fractions import Fraction
+
+import torch
+
+# ---- delta 3: mcore import guard (test-env fallback only) ----
+try:
+    from megatron.core import tensor_parallel as _tp
+except Exception:                                   # no mcore / no CANN
+    _tp = None
+
+
+def _pg_size(group):
+    if group is None:
+        return 1
+    return torch.distributed.get_world_size(group)
+
+
+def _pg_rank(group):
+    if group is None:
+        return 0
+    return torch.distributed.get_rank(group)
+
+
+class _NoRngTracker:
+    """mcore-less stand-in: is_initialized() False -> upstream nullcontext."""
+
+    @staticmethod
+    def is_initialized():
+        return False
+
+
+def _rng_tracker():
+    if _tp is not None:
+        return _tp.get_cuda_rng_tracker()
+    return _NoRngTracker
+
+
+def _dp_tracker_name():
+    if _tp is not None:
+        return _tp.get_data_parallel_rng_tracker_name()
+    return "data-parallel-rng"      # unreachable: stub is never initialized
+
+
+def _mix_hidden_state_history(
+    older_hidden_states,            # [num_older, S, B, H]
+    newest_hidden_state,            # [S, B, H]
+    *,
+    sequence_parallel=False,
+    tp_group=None,
+    cp_group=None,
+    rng_tracker_name=None,
+    p_newest=None,                  # delta 1
+):
+    """Select one accumulated hidden state independently for every token.
+
+    Upstream docstring (mcore multi_token_prediction.py): draw one
+    reproducible mask for this DP replica's full logical sequence, then
+    give each SP/CP token owner a disjoint slice. TP ranks with replicated
+    sequence positions continue to use the same selections.
+    """
+    assert older_hidden_states.size(0) > 0, \
+        "Hidden State Mixing requires an older state."
+    num_older_states = older_hidden_states.size(0)
+    num_states = num_older_states + 1
+
+    sequence_length, batch_size, hidden_size = newest_hidden_state.shape
+    sequence_parallel_size = _pg_size(tp_group) if sequence_parallel else 1
+    sequence_parallel_rank = _pg_rank(tp_group) if sequence_parallel else 0
+    context_parallel_size = _pg_size(cp_group)
+    context_parallel_rank = _pg_rank(cp_group)
+    sequence_owner_count = sequence_parallel_size * context_parallel_size
+    sequence_owner_rank = (context_parallel_rank * sequence_parallel_size
+                           + sequence_parallel_rank)
+
+    rng_tracker = _rng_tracker()
+    rng_context = (
+        rng_tracker.fork(rng_tracker_name or _dp_tracker_name())
+        if rng_tracker.is_initialized()
+        else nullcontext()
+    )
+    draw_shape = (1, sequence_owner_count * sequence_length, batch_size, 1)
+    device = newest_hidden_state.device
+    with rng_context:
+        if p_newest is None:
+            # upstream draw law — bit-identical RNG consumption
+            all_indices = torch.randint(num_states, draw_shape, device=device)
+        else:
+            # delta 1: Bernoulli(p_newest) toward newest, uniform among older
+            all_is_newest = torch.rand(draw_shape, device=device).lt(p_newest)
+            all_older_indices = (
+                torch.randint(num_older_states, draw_shape, device=device)
+                if num_older_states > 1 else None
+            )
+    owner_start = sequence_owner_rank * sequence_length
+    if p_newest is None:
+        indices = all_indices[:, owner_start:owner_start + sequence_length]
+        selected_is_newest = indices.eq(num_older_states)
+    else:
+        selected_is_newest = all_is_newest[:, owner_start:
+                                           owner_start + sequence_length]
+
+    if num_older_states == 1:
+        # delta 2: single older candidate — skip the stack gather entirely
+        # (upstream-equivalent: clamp_max(0)==0 -> gather == older[0]).
+        invalid_locations = ~older_hidden_states[0].any(dim=-1, keepdim=True)
+        use_newest = selected_is_newest.squeeze(0) | invalid_locations
+        return torch.where(use_newest, newest_hidden_state,
+                           older_hidden_states[0])
+
+    # ---- upstream body verbatim (num_older > 1; T1 exercises this path) ----
+    if p_newest is None:
+        older_indices = indices.clamp_max(num_older_states - 1)
+    else:
+        older_indices = all_older_indices[:, owner_start:
+                                          owner_start + sequence_length]
+    invalid_locations = ~older_hidden_states.any(dim=-1, keepdim=True)
+    selected_is_invalid = torch.gather(invalid_locations, dim=0,
+                                       index=older_indices)
+    use_newest = selected_is_newest | selected_is_invalid
+    selected_older = torch.gather(
+        older_hidden_states, dim=0,
+        index=older_indices.expand(-1, -1, -1, hidden_size)
+    )
+    return torch.where(
+        use_newest.expand_as(selected_older),
+        newest_hidden_state.unsqueeze(0), selected_older
+    ).squeeze(0)
+
+
+# ---- §4b schedules (Fraction-exact; T1.5 asserts the table) ----
+def _sched_p_own(k, sched, p_own):
+    """Per-hop P(own state) — exact Fraction for unif/esr, float for const.
+
+    unif  : (k-1)/k  — uniform-history marginal (mcore semantics)
+    esr   : 1 - prod_{j=0}^{k-2} 2^j/(2^j+1) — modelopt sparse_replace
+            cumulative-dilution semantics (hf_eagle.py num_to_replace)
+    const : P_OWN (schedule-free constant)
+    """
+    if sched == "unif":
+        return Fraction(k - 1, k)
+    if sched == "esr":
+        keep = Fraction(1)
+        for j in range(k - 1):
+            keep *= Fraction(2 ** j, 2 ** j + 1)
+        return 1 - keep
+    if sched == "const":
+        return float(p_own)
+    raise ValueError(f"unknown HSM sched: {sched!r} (unif|esr|const)")
+
+
+# ---- §6 knobs ----
+def hsm_enabled():
+    """Parse GLM53_V10_HSM* env -> None (off, gate 1) or (sched, p_own)."""
+    if os.environ.get("GLM53_V10_HSM", "0") != "1":
+        return None
+    sched = os.environ.get("GLM53_V10_HSM_SCHED", "unif")
+    if sched not in ("unif", "esr", "const"):
+        raise ValueError(
+            f"GLM53_V10_HSM_SCHED must be unif|esr|const, got {sched!r}")
+    p_own = float(os.environ.get("GLM53_V10_HSM_P_OWN", "1.0"))
+    if not (0.0 <= p_own <= 1.0):
+        raise ValueError(f"GLM53_V10_HSM_P_OWN out of [0,1]: {p_own}")
+    return (sched, p_own)
+
+
+# ---- per-step observed own-fraction accumulator (§7 dashboard; the
+# trainer's rank-0 log line reads it via hsm_stats_line) ----
+_LAST_OWN = []
+_OBS_STRIDE = 16          # sampled equality probe: ~8k rows at S=131072,
+                          # ±0.01 at 6 sigma — dashboard-grade, cheap
+
+
+def hsm_stats_line():
+    """'0.50/0.67/0.75/0.80' — observed own-fractions of the latest step.
+
+    Empty string when nothing mixed (HSM off / K=1) — the log line omits.
+    """
+    return "/".join(f"{v:.2f}" for v in _LAST_OWN)
+
+
+def mix_hop_input(h_prev, dec, k, hsm_cfg, tp_group=None):
+    """§4 sketch glue: hop-k chain input = vendor mix of the two candidates.
+
+    Short-circuits before touching any tensor when the schedule resolves
+    to p_own >= 1.0 (const P_OWN=1.0 -> gate 2 structural identity: h_prev
+    returned verbatim, zero memory, zero RNG draws).
+    hsm_cfg None (HSM=0) never reaches here — the trainer-side branch is
+    gate 1.
+    """
+    sched, p_own = hsm_cfg
+    p = _sched_p_own(k, sched, p_own)
+    if k == 2:
+        del _LAST_OWN[:]                       # new step, fresh accumulator
+    if float(p) >= 1.0:
+        _LAST_OWN.append(1.0)
+        return h_prev
+    # teacher-aligned slice + zero-pad tail (§4 sketch; the zero rows fall
+    # back to newest via the upstream invalid-row guard)
+    th = torch.cat([dec[k - 1:], torch.zeros_like(dec[:k - 1])])
+    h_in = _mix_hidden_state_history(
+        th.unsqueeze(0), h_prev,
+        tp_group=tp_group, p_newest=float(p),
+    )
+    # observed own-fraction: sampled bitwise-equality probe against h_prev
+    # (rows selected as newest are exact copies; catches RNG/TP divergence
+    # in the field — T2.3/T2.4 read this from the logs)
+    with torch.no_grad():
+        _obs = float((h_in[::_OBS_STRIDE] == h_prev[::_OBS_STRIDE])
+                     .all(dim=-1).float().mean())
+    _LAST_OWN.append(_obs)
+    return h_in
