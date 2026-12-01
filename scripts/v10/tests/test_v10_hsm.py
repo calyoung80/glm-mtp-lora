@@ -190,3 +190,28 @@ def test_t1_9_tail_immunity():
             # zero rows anywhere in the output are a leak by definition
             assert not (h_in == 0).all(dim=-1).any(), \
                 f"zero row leaked: sched={sched} p={p} k={k}"
+
+
+def test_t1_10_rng_stream_registration():
+    """mcore :82-104 contract, fallback side: without an initialized
+    megatron tracker, register_hsm_rng_tracker returns False (idempotent
+    no-op), _HSM_RNG_READY stays False, and the wrapper keeps mixing on
+    the vendored default stream — CPU/pytest hosts never regress. The
+    registered path (True + dedicated 'mtp-hsm-rng' fork) is exercised
+    on the .83 T2 rig, where the harness asserts it."""
+    from v10_hsm import register_hsm_rng_tracker, _HSM_RNG_READY
+    ok = register_hsm_rng_tracker(1234, dp_rank=0)
+    if ok:
+        # tracker present AND initialized (not the pytest env) —
+        # assert idempotency and let the rig cover the rest
+        assert register_hsm_rng_tracker(1234, dp_rank=0)
+        return
+    assert ok is False
+    assert not _HSM_RNG_READY
+    g = torch.Generator().manual_seed(7)
+    dec = torch.randn(64, 1, 8, generator=g)
+    h_prev = torch.randn(64, 1, 8, generator=g)
+    torch.manual_seed(11)
+    h_in = mix_hop_input(h_prev, dec, 3, ("unif", 1.0))
+    assert h_in.shape == h_prev.shape
+    assert not (h_in == 0).all(dim=-1).any()

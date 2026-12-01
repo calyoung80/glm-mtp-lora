@@ -742,6 +742,18 @@ def main():
 
     from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
     model_parallel_cuda_manual_seed(1234)
+    # ---- V11a HSM (mcore :82-104): dedicated 'mtp-hsm-rng' stream — one
+    # per distinct-data rank, registered beside the manual seed; mix_hop_input
+    # prefers it over the DP stream (upstream stream contract + isolation).
+    from v10_hsm import register_hsm_rng_tracker
+    try:
+        from megatron.core import parallel_state as _mps_hsm
+        _dp_rank = _mps_hsm.get_data_parallel_rank()
+    except Exception:
+        _dp_rank = 0
+    if not register_hsm_rng_tracker(1234, dp_rank=_dp_rank) and rank == 0:
+        print("[v10-trainer] WARN mtp-hsm-rng registration failed; "
+              "HSM draws fall back to the DP stream", flush=True)
 
     recipe_mode = os.environ.get("GLM53_V10_RECIPE", "0") == "1"
     mtp_only = os.environ.get("GLM53_V10_MTP_ONLY", "0") == "1"
