@@ -58,21 +58,17 @@ hop k 输入: (mix_k, e(x_{t+k-1}))
 ## 4. 代码 sketch（改刀点 2 的实体）
 
 ```python
-# ---- V11 HSM: mix own chain state with teacher-aligned state ----
+# ---- V11 HSM（v3：核心混合 = mcore `_mix_hidden_state_history` vendor，§12a）----
 # 只在训练链（_chain_ce_loss）生效；diag/eval 路径不进此分支
 if _hsm_on and k >= 2:
-    # 教师对齐态 dec[t+k-1]：尾部 k-1 位零垫（对齐 mcore roll 的实现惯例）
+    # 教师对齐态 dec[t+k-1]：尾部 k-1 位零垫（零行兜底是 vendor 函数内建）
     th = torch.cat([dec[k - 1:], torch.zeros_like(dec[:k - 1])])
-    # RNG：CPU 确定性种子（含全局步数与 k）→ TP=16 全 rank 一致。
-    # mcore 用专用 rng tracker 'mtp-hsm-rng' + fork 达成同一目的
-    #（其种子 = initial_seed + 2^40 + dp_rank，TP peers 共流）；
-    # Ascend 栈不依赖 cuda rng tracker，取 CPU 等价实现。
-    _g = torch.Generator()                    # 每跳新建
-    _g.manual_seed(_hsm_seed + step * 1009 + k * 101)
-    _keep = torch.rand(S, 1, 1, generator=_g).to(dec.device) < _hsm_p_own(k)
-    # 零垫行兜底（mcore 同款守卫）：无效教师行强制用自产态，防零向量进 mtp
-    _keep = _keep | (th.abs().sum(-1, keepdim=True) == 0)
-    h_in = torch.where(_keep, h_prev, th)
+    h_in = _mix_hidden_state_history(       # ← mcore 主线 vendor，偏差仅 2 处
+        th.unsqueeze(0),                    # older 栈：[1, S, B, H]
+        h_prev,                              # newest：自产链态
+        tp_group=_tp_group,                  # mcore TP 组（TP 一致切片）
+        p_newest=_hsm_p_own(k),              # 偏差①：调度偏置（None=上游原样）
+    )
 else:
     h_in = h_prev
 mtp_out = model.mtp(input_ids=ids_k, position_ids=pos_b,
@@ -81,10 +77,11 @@ mtp_out = model.mtp(input_ids=ids_k, position_ids=pos_b,
 h_prev = d_k                                      # 599 原样
 ```
 
-**v2 修订（2026-12-01，对照参考实现，§12）：**
-1. **零垫行兜底**：mcore `_mix_hidden_state_history` 对 rolled 尾部零行显式检测（`~older.any(dim=-1)`）并回退 newest（自产态）——原 sketch 会把零向量喂进 mtp，已加守卫。
-2. **TP 一致 RNG**：混合掩码必须全 TP rank 逐位一致（隐状态在 TP 间复制）。mcore 用 per-DP-replica RNG tracker；我们用 CPU 确定性种子（步数+k 派生），附带可复现性红利。
-3. **跳 1 不混**：mcore 首深度 `len(history)==1` 不混合——与原设计一致 ✓。
+**v3 修订（2026-12-01 复用化——"不重复造轮子"）：**
+1. **核心混合逻辑 = mcore `_mix_hidden_state_history` 原文 vendor**（溯源 §12a），已记录偏差仅 2 处：① `p_newest` 调度偏置参数（None → 上游逐位等价）；② `num_older==1` 快路径（跳过 stack+gather，省 1.34G 峰值）。
+2. **RNG = mcore 自有机制直接复用，零新代码**：vendor 函数内建 `rng_tracker.fork(get_data_parallel_rng_tracker_name())`；本栈 (a) 训练器 :701 已调 `model_parallel_cuda_manual_seed(1234)` 初始化 tracker，(b) `npu_shim`（launch_ce_gate.py:40-48）已把 set_rng_state/manual_seed 补丁到 npu——TP 一致性 = mcore 原生保证（v2 的 CPU 生成器方案作废）。
+3. **零垫行兜底 = 上游内建**（`invalid_locations` 检测 → 回退 newest）——v2 手搓守卫行删除。
+4. **跳 1 不混**：上游同款（首深度无混合）✓。
 
 ## 4b. p_own(k) 调度（论文 §4.4 两模式，公式已从官方代码落地）
 
@@ -104,13 +101,13 @@ h_prev = d_k                                      # 599 原样
 
 ## 5. 内存工程账
 
-逐跳新增 [S,1,H] bf16（131072×5120×2）= **1.34G**：
-- `th`（切片+垫尾，**非 roll**——roll 是全量拷贝，无必要）：瞬态，mtp 调用后释放
-- `h_in`（where 输出）：顶替 `h_prev` 进 mcore 重算栈，尺寸相同 → **净零增量**
+峰值新增 **+2.7G/步**（两笔 [S,1,H] bf16，131072×5120×2=1.34G each；v2 曾记 1.34G——按 vendor 真实数据流修正）：
+- `th`（切片+垫尾，**非 roll**）：瞬态，混合后释放
+- `h_in`（混合输出）：顶替 `h_prev` 进 mcore 重算栈——attempt4 里 `h_prev` 原样直传零新增，故 h_in 是净增一笔；上游 gather 输出被偏差②（num_older==1 快路径）省掉
 - 峰值增量 ≈ +1.34G/跳瞬态
 
-预算：resv 55.2G / 红线 61.27G，余量 ~6G。风险点：重窗（27166/107932/142799 等 6,000+ 行）与 HSM 叠加。规则：
-- V11a 首个重窗过点时盯 resv；>58G **先报告**（不自动降级）
+预算：resv 55.2G + 2.7G ≈ **57.9G** / 红线 61.27G。风险点：重窗（27166/107932/142799 等 6,000+ 行）与 HSM 叠加——chunked 修复后重窗 resv 与常窗同平（55.2G），叠加后仍 ~57.9G。规则：
+- V11a **首窗起**盯 resv；>58G **先报告**（57.9G 已贴线，不自动降级）
 - 退化方案（若顶线）：窗级硬币（标量开关，零额外张量，语义粗一档仍有效）
 
 **为何不做 mcore 全 history 版**：mcore `mtp_hsm` 保留并逐深度 re-roll 全部历史态（hop 5 需 4×[S,H] 历史 + roll 瞬态 ≈ 10G+），远超我们 ~6G 余量。二候选 {自产 d_{k-1}, 教师对齐 dec[t+k-1]} 是内存约束下的忠实化简：两者都是"对齐同一预测目标"的合法候选（mcore 语义确认），教师态表 TV 块 586 行已现成。
@@ -120,8 +117,10 @@ h_prev = d_k                                      # 599 原样
 ```
 GLM53_V10_HSM=0/1          # 总开关，默认 0
 GLM53_V10_HSM_SCHED=unif   # unif=③k/(k+1)（默认）| esr=①累积边际 | const=常数 P_OWN
-GLM53_V10_HSM_P_OWN=1.0     # const 调度常数；1.0 = 恒用自产态（零点门 2）
-GLM53_V10_HSM_SEED=1234     # CPU RNG 基种子（TP 一致性见 §4 修订 2）
+GLM53_V10_HSM_P_OWN=1.0    # const 调度常数；1.0 = 恒用自产态（零点门 2）
+# （v3：HSM_SEED 旋钮作废——RNG 走 mcore DP tracker fork，种子源头 :701
+#   model_parallel_cuda_manual_seed(1234)，本栈无其他 DP tracker 消费者，
+#   无需隔离流；见 §4 v3 修订 2 与 §12a）
 ```
 
 双零点回归（房规三级，对齐 chunked 修复的验证纪律）：
@@ -196,3 +195,20 @@ if _hsgd_on and torch.rand(1).item() < _hsgd_p:
 线上锚点：[Model-Optimizer PR #3214](https://github.com/NVIDIA/Model-Optimizer/pull/3214)（commit d38c287 "Add uniform layer sampling as HSM mode in eagle training"）；其 CHANGELOG 注明 "the default `sparse_replace` mode preserves the existing mixing behavior"——即 **sparse_replace/ESR 是论文首发实现，uniform_layer_sample 为后补模式**；mcore 侧 `mtp_hsm` 随 [core v0.17.0](https://github.com/NVIDIA/Megatron-LM/releases/tag/core_v0.17.0) 代际发布。论文 [arXiv:2611.34092](https://arxiv.org/abs/2611.34092) §4.4 TOC 三小节（Uniform layer sampling / Exponential sparse replacement (HSM-ESR) / Implementation）与代码两模式一一对应。
 
 **对齐语义验证（本档最重要的结论之一）**：mcore :2970 注释证实我们 `dec[t+k-1]` 的选法 = 官方"逐深度 roll 对齐到同一预测目标"的等价实现——我们用 TV 块现成表切片，不引入 roll；零垫尾部行官方同样显式兜底（:152-154 检测零行 → 回退 newest）。
+
+## 12a. Vendor 溯源与环境事实（2026-12-01 复用化核查）
+
+**容器事实（.92 glm53-train-v104，只读核查，未触碰在跑训练）**：
+- mcore = `/data/v104/mcore0182-src`（0.18.2 源码树，非 pip 安装）——**不含 `mtp_hsm`**（grep=0）→ 直接 import 无门，vendor 是唯一复用形态；升级容器 mcore 为禁区（在跑环境稳定性，attempt4 进行中）
+- modelopt：容器未装
+- RNG tracker 基建在 0.18.2 齐备：`CudaRNGStatesTracker.fork`（random.py:298）、`get_data_parallel_rng_tracker_name`（:210）
+- 本栈 NPU 适配已就位：`npu_shim`（launch_ce_gate.py:26-48）把 `torch.cuda.set_rng_state/manual_seed(_all)` 与 mcore `tensor_parallel.random.set_rng_state` 全部改道 npu——vendor 函数的 fork 路径**零适配可用**；训练器 :701 `model_parallel_cuda_manual_seed(1234)` 已初始化 tracker
+
+**Vendor 源**：`_mix_hidden_state_history`（含 docstring与内建守卫）——NVIDIA/Megatron-LM main，`megatron/core/transformer/multi_token_prediction.py:107-160`，本地副本 `analysis\hsm_ref\mcore_multi_token_prediction.py`。许可证 Apache-2.0，provenance 头随 vendor 块入 v10_trainer.py。**已记录偏差仅 2 处**（§4 v3）：`p_newest` 偏置参数、`num_older==1` 快路径。
+
+**接入面（v10_trainer.py 实测行号，2026-12-01 对码核实）**：混块插在 482-483 之间（ids_k roll 后、mtp 调用前）；教师态 `dec[sel+(k-1)]` 与 TV 块 586 行同源同表；链 446/499/599 不动；row_sel 生产路径 B=1、选中行 ~625——混合粒度（全 S 逐位置）与 mcore `(1, S, B, 1)` 索引形状一致。
+
+**不整块复用的社区代码与理由（备案）**：
+- mcore `MultiTokenPredictionBlock.forward` 循环整体：我们的链循环承担 teacher-forced `ids_k`、hqueue 窗口、chunked TV/CE、row_sel 选择——社区循环没有我们的损失/数据几何，换用=推翻 V10 方法本体
+- modelopt EAGLE 插件：EAGLE TTT 包装器是另一种草稿范式（EAGLE ≠ GLM MTP 链），且容器未装
+- 升级容器 mcore 至 main 以直接 import：禁区（在跑环境）
