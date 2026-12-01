@@ -33,9 +33,12 @@ run() {  # name tree hsm sched pown
 # T2RESULT: one line per run, rank-0 only, post-barrier (no interleaving).
 # strip() drops the dashboard fields that legitimately differ between
 # trees/modes (ag= — tag tree has no a_greedy; hsm=/hsm_env= — the mix
-# observability); the gate compares the LOSS fields bitwise.
+# observability; tree= — the tree under test, by design); the gate
+# compares the LOSS fields bitwise. (v3: tree= added — matches
+# t2_rediff.sh; the driver's GATE-1 used to print a cosmetic FAIL-DIFF
+# whose only delta was the tree= field.)
 strip() {
-  sed "s/ hsm=[^ ]*//; s/ hsm_env=[^ ]*//; s/ ag=\[[^]]*\]//" "$1" \
+  sed "s/ hsm=[^ ]*//; s/ hsm_env=[^ ]*//; s/ ag=\[[^]]*\]//; s/tree=[^ ]*//" "$1" \
     | grep "T2RESULT"
 }
 
