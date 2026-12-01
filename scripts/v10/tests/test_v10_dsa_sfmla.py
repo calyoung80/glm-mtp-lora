@@ -18,6 +18,7 @@ SAFE-FORM semantics under test (probe matrix 13k-13k13, 2026-12-02):
 T1: kernel forward vs fp32 first-L-slots reference        (rel < 2e-2)
 T2: kernel grads (dq_nope/dW_K/dW_V/dkv_lat) vs fp32 ref  (rel < 5e-2)
 T3: absorb algebra: absorbed vs unabsorbed, fp32          (rel < 1e-4)
+T4: split_for_kernel decision (all-late/mixed/unreachable)
 
 Geometry: S=512 (rows [T0,512) called), H=4, DQ=DV=256, DL=512, POOL=4,
 BUDGET=100 -> K'=403 slots, L=400 (= 4*BUDGET).
@@ -113,7 +114,7 @@ def main():
     w_v_k = w_v_r.detach().to(torch.bfloat16).clone().requires_grad_()
     kv_lat_k = kv_lat.clone().requires_grad_()
     out_k = sf.absorbed_sfmla(q_nope_k, w_k_k, w_v_k, kv_lat_k, topk, SCALE,
-                              allow_truncation=True)
+                              fixed_tlen=L)
 
     # ---------------- T1: forward parity -------------------------------
     with torch.no_grad():
@@ -162,9 +163,25 @@ def main():
     print(f"T3 algebra: rel={rel3:.2e} (fp32 associativity)")
     t3_ok = rel3 < 1e-4
 
-    print("VERDICT:", "PASS" if (t1_ok and t2_ok and t3_ok) else
-          f"FAIL (T1={t1_ok} T2={t2_ok} T3={t3_ok})")
-    return 0 if (t1_ok and t2_ok and t3_ok) else 1
+    # ---------------- T4: split_for_kernel (design A decision) ---------
+    # (a) the test's own all-late tensor: every row qualifies -> t0 == 0
+    t0a, nvalid = sf.split_for_kernel(topk, L)
+    n_late_min = int(nvalid[0].min())
+    # (b) mixed tensor: 5 short rows (n=100) prepended -> t0 == 5
+    early = torch.full((1, 5, K1), -1, dtype=torch.int32, device=topk.device)
+    torch.manual_seed(99)
+    for j in range(5):
+        early[0, j, 0:100] = torch.randperm(S)[:100]
+    t0b, _ = sf.split_for_kernel(torch.cat([early, topk], dim=1), L)
+    # (c) unreachable threshold -> t0 == row count (no suffix)
+    t0c, _ = sf.split_for_kernel(topk, K1 + 10)
+    print(f"T4 split  : all-late t0={t0a} (exp 0), mixed t0={t0b} (exp 5),"
+          f" unreachable t0={t0c} (exp {SQ}), n_late_min={n_late_min}")
+    t4_ok = bool(t0a == 0 and t0b == 5 and t0c == SQ and n_late_min >= L)
+
+    print("VERDICT:", "PASS" if (t1_ok and t2_ok and t3_ok and t4_ok) else
+          f"FAIL (T1={t1_ok} T2={t2_ok} T3={t3_ok} T4={t4_ok})")
+    return 0 if (t1_ok and t2_ok and t3_ok and t4_ok) else 1
 
 
 if __name__ == "__main__":

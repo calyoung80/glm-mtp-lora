@@ -63,10 +63,18 @@ Contract facts (probes 13g-13k13, 2026-12-01/02, glm53-ops-build):
 - noise floor (no boost): out/grad rel ~0.006 at L=400 vs fp32; the
   full chain passes the standalone test (T1/T2/T3, 2026-12-02)
 
+DESIGN A — split-call (user-approved 2026-12-02): v10_dsa._forward_sfmla
+splits rows: [0, t0) via the chunked path (arm semantics, early rows),
+[t0, S) via this module with fixed_tlen = L = index_topk (pool-token
+width). Rows with n > L drop their 0-3 always_select_tail keys (the
+approved semantics deviation vs the arm's chunked path). split_for_kernel()
+computes t0 = the first row of the maximal suffix with n >= L.
+
 Env:
-- GLM53_V10_DSA_KERNEL: 0 = off (default; chunked path), 1 = on,
-  "gate" = on + one-shot allclose audit vs the chunked path on first call
-  (per process), abort to chunked path on mismatch
+- GLM53_V10_DSA_KERNEL: 0 = off (default; chunked path), 1 = on (split),
+  "gate" = on + one-shot audit on first call (per process): sampled late
+  rows vs an fp32 exact-semantics reference (first-L slots), abort to
+  chunked path on mismatch
 - GLM53_V10_DSA_KERNEL_ATOL / _RTOL: gate tolerances (default 2e-2)
 
 Any exception inside the kernel path falls back to the chunked path with
@@ -196,7 +204,32 @@ class _SparseFlashMlaFn(torch.autograd.Function):
         return res[0], res[1], None, None, None, None, None
 
 
-def _slot_indices(topk, allow_truncation=False):
+def split_for_kernel(topk, min_slots):
+    """Split-call decision (design A, V10.7 4e(8)): find the maximal row
+    suffix where EVERY row has >= min_slots valid (>=0) slots.
+
+    topk [B,S,K'] int (batch-major, B=1 trainer contract); returns
+    (t0, nvalid) with t0 = the first row of that suffix (t0 == S when no
+    row qualifies — caller must fall back). nvalid [B,S] int64 is
+    returned so the caller can reuse it.
+
+    Production geometry: rows [t0, S) have n in {L, L+1, L+2, L+3}
+    (L = index_topk pool tokens; the 0-3 trailing slots are the
+    always_select_tail keys the kernel call drops by design).
+    """
+    assert topk.dim() == 3 and topk.shape[0] == 1, \
+        f"topk must be [1,S,K'], got {tuple(topk.shape)}"
+    nvalid = (topk[0] >= 0).sum(dim=-1)                       # [S]
+    ok = nvalid >= min_slots                                  # [S] bool
+    # suffix-all-ok mask; exists iff the LAST row qualifies
+    suff = ok.flip(0).cummin(dim=0).values.flip(0)            # [S] bool
+    if not bool(suff[-1]):
+        return int(topk.shape[1]), nvalid.unsqueeze(0)
+    t0 = int(suff.nonzero()[0].item())
+    return t0, nvalid.unsqueeze(0)
+
+
+def _slot_indices(topk, allow_truncation=False, fixed_tlen=None):
     """[B,S,K'] int (-1-padded) -> kernel slots [B,S,1,K'] + tlen.
 
     SAFE-FORM GATE (probe matrix 13k/13k2-13k6, 2026-12-02). The op build
@@ -233,18 +266,27 @@ def _slot_indices(topk, allow_truncation=False):
     # n > L lose their trailing (tail) keys — the option-(A) semantics.
     nvalid = (t >= 0).sum(dim=-1)                              # [B,S]
     l_min = int(nvalid.min())
+    if fixed_tlen is not None:
+        # split-call form: the caller picked L explicitly (design A:
+        # L = index_topk pool tokens; rows with n > L drop their tail
+        # keys BY DESIGN). Every row must have at least L valid slots.
+        if l_min < fixed_tlen:
+            raise ValueError(
+                f"sfmla safe-form gate: row with {l_min} valid slots < "
+                f"fixed_tlen={fixed_tlen}; falling back to chunked path")
+        l_min = fixed_tlen
     if l_min <= 0:
         raise ValueError(
             "sfmla safe-form gate: a topk row has no valid slots; "
             "falling back to chunked path")
-    if l_min < k and not allow_truncation:
+    if l_min < k and not allow_truncation and fixed_tlen is None:
         # NEVER silently compute truncated semantics: without the explicit
         # option-(A) opt-in the kernel path must fall back to chunked.
         raise ValueError(
             f"sfmla safe-form gate: varying row lengths (min {l_min} of "
             f"{k} slots) would truncate every row to {l_min} slots — "
-            "pass allow_truncation=True (split-call option A) or fix "
-            "upstream; falling back to chunked path")
+            "pass allow_truncation=True or fixed_tlen=L (split-call "
+            "option A) or fix upstream; falling back to chunked path")
     # SLICE the slot axis to L: the op call carries K = L = tlen with NO
     # -1s anywhere in the tensor. Kept -1s are fine at tlen=60 (P1) but
     # crash or garbage at large tlen (13k8-A / wiring test: fftsplus fault
@@ -259,13 +301,16 @@ def _slot_indices(topk, allow_truncation=False):
     return idx, tlen
 
 
-def dsa_sfmla_forward(q_abs, kv_lat, topk, scale, allow_truncation=False):
+def dsa_sfmla_forward(q_abs, kv_lat, topk, scale, allow_truncation=False,
+                      fixed_tlen=None):
     """Kernel attention on the absorbed geometry.
 
     q_abs  [B,Sq,h,512] bf16 (q_nope @ W_K, BSND)
     kv_lat [B,Skv,1,512] bf16 (shared latent, BSND with N2=1); Skv >= Sq
     (split-call form: late query rows only, full kv addressable)
     topk   [B,Sq,K'] int32 with -1 padding
+    fixed_tlen: explicit uniform tlen (design A: the pool-token width);
+    every row must have >= fixed_tlen valid slots.
     Returns out_lat [B,Sq,h,512] bf16.
     """
     import cann_ops_transformer as cot  # noqa: F401  (presence check)
@@ -274,7 +319,7 @@ def dsa_sfmla_forward(q_abs, kv_lat, topk, scale, allow_truncation=False):
     assert kv_lat.shape[:1] == (b,) and kv_lat.shape[2:] == (1, 512) \
         and kv_lat.shape[1] >= sq, tuple(kv_lat.shape)
     assert b == 1, "trainer contract: B=1"
-    idx, tlen = _slot_indices(topk, allow_truncation)
+    idx, tlen = _slot_indices(topk, allow_truncation, fixed_tlen)
     K = idx.shape[-1]
     sinks = torch.zeros(h, dtype=torch.float32, device=q_abs.device)
     md = _metadata(h, sq, kv_lat.shape[1], K, tlen, q_abs.device)
@@ -282,19 +327,19 @@ def dsa_sfmla_forward(q_abs, kv_lat, topk, scale, allow_truncation=False):
 
 
 def absorbed_sfmla(q_nope, w_k, w_v, kv_lat, topk, scale,
-                   allow_truncation=False):
+                   allow_truncation=False, fixed_tlen=None):
     """Full absorbed-recast step (BSND in/out at the [B,S,..] level).
 
     q_nope [B,Sq,h,256] bf16; w_k/w_v [h,256,512] bf16 (views of
     kv_b_proj.weight); kv_lat [B,Skv,1,512] bf16 (Skv >= Sq); topk
     [B,Sq,K'] int32. Returns out [B,Sq,h,256] bf16 (= out_lat @ w_v)
     with standard autograd through the absorb matmuls (grads flow into
-    w_k/w_v/kv_lat/q_nope). allow_truncation: option-(A) opt-in — see
-    _slot_indices.
+    w_k/w_v/kv_lat/q_nope). allow_truncation / fixed_tlen: option-(A)
+    opt-ins — see _slot_indices.
     """
     q_abs = torch.einsum("bshc,hcd->bshd", q_nope, w_k)     # [B,S,h,512]
     out_lat = dsa_sfmla_forward(q_abs, kv_lat, topk, scale,
-                                allow_truncation)            # [B,S,h,512]
+                                allow_truncation, fixed_tlen)  # [B,S,h,512]
     return torch.einsum("bshd,hvd->bshv", out_lat, w_v)      # [B,S,h,256]
 
 

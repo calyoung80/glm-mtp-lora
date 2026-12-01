@@ -479,27 +479,28 @@ class V10DSAAttention(MegatronModule):
                     kmode = v10_dsa_sfmla.kernel_mode()
             if kmode:
                 try:
-                    out = self._forward_sfmla(q, kv_lat, topk, sq, bsz)
+                    out = self._forward_sfmla(
+                        q, k_nope, v, kv_lat, topk, sq, bsz)
                     if kmode == "gate" and not _SFMLA_GATE["done"]:
                         _SFMLA_GATE["done"] = True
+                        # gate: fp32 EXACT-semantics reference on sampled
+                        # LATE rows (first-L slots = pools; the kernel
+                        # drops the 0-3 tail keys by design, so comparing
+                        # against the chunked path would conflate the
+                        # intentional deviation with breakage). Validates
+                        # the whole absorbed chain (W_K/W_V + kernel +
+                        # un-absorb) at bf16 noise level.
                         with torch.no_grad():
-                            ref = self._forward_chunked(
-                                q, k_nope, v, topk, sq)
-                        # Kernel = dense semantics; chunked = historical
-                        # -1-clamp multiset. They agree on rows WITHOUT -1
-                        # padding (modulo the chunked path's one extra
-                        # key-0 column, a sub-tolerance effect); rows with
-                        # -1 padding differ BY DESIGN (the kernel fixes the
-                        # early-token key-0 domination) — excluded here.
-                        row_ok = ~(topk < 0).any(dim=-1)[0]   # [S] bool
-                        if bool(row_ok.any()):
-                            v10_dsa_sfmla.gate_check(
-                                out[row_ok], ref[row_ok],
-                                tag="sfmla-vs-chunked(no-pad rows)")
-                        else:
-                            warnings.warn(
-                                "[v10_dsa] sfmla gate skipped: every row "
-                                "has -1 padding (no comparable rows)")
+                            worst = self._sfmla_gate_rows(
+                                out, q, k_nope, v, topk)
+                        _, rtol = v10_dsa_sfmla.gate_tolerances()
+                        if worst > rtol:
+                            raise RuntimeError(
+                                "sfmla gate FAIL: worst sampled-row rel "
+                                f"{worst:.5f} > rtol {rtol}")
+                        warnings.warn(
+                            "[v10_dsa] sfmla gate PASS: worst sampled-row"
+                            f" rel {worst:.5f} (fp32 first-L reference)")
                     out = out.unsqueeze(1)                    # [sq, 1, H*vd]
                     out, bias = self.o_proj(out)
                     return out, bias
@@ -533,34 +534,104 @@ class V10DSAAttention(MegatronModule):
         out, bias = self.o_proj(out)
         return out, bias
 
-    def _forward_sfmla(self, q, kv_lat, topk, sq, bsz):
-        """DSpark kernel path (V10.7 §4) — absorbed-recast, BSND.
+    def _forward_sfmla(self, q, k_nope, v, kv_lat, topk, sq, bsz):
+        """DSpark kernel path (V10.7 §4, design A split-call) — absorbed-recast.
 
-        q [S,B,h,256] (q_b_proj output view); kv_lat [S,B,512] (post
-        kv_a_layernorm latent — the kernel's shared kv operand, D=512);
-        topk [B,S,K'] int32 with -1 padding. Returns [sq, h*vd] bf16
-        (pre-o_proj, same contract as _forward_chunked).
+        q [S,B,h,256]; k_nope/v [S,B,h,256] (unabsorbed explicit k/v —
+        the early-row chunked part and the gate reference need them);
+        kv_lat [S,B,512]; topk [B,S,K'] int32. Returns [sq, h*vd] bf16
+        (pre-o_proj, same contract as _forward_chunked; B=1).
+
+        SPLIT-CALL (V10.7 4e(8) design A, user-approved 2026-12-02): the
+        op build only accepts uniform tlen, so a single call cannot carry
+        the production's varying row lengths. Split instead:
+          - rows [0, t0): chunked path (unchanged arm semantics — these
+            are the early rows with n < L; ~1.6% of S at production
+            geometry; cheap because their topk rows are short)
+          - rows [t0, S): kernel call, Sq = S-t0 < Skv = S, uniform
+            tlen = L = index_topk (the pool-token width). Rows with
+            n > L (0-3 always_select_tail keys at slots [L, K')) DROP
+            those tail keys by design — the approved option-(A)
+            semantics deviation vs the chunked/arm path.
+        t0 = first row of the maximal suffix where every row has
+        n >= L (split_for_kernel; data-driven, no geometry assumptions).
 
         Absorb algebra (associativity of the unabsorbed dot product):
           score = (q_nope @ W_K[h]) . kv_lat * scale == q_nope . (W_K[h] @
           kv_lat) * scale; out = (P @ kv_lat) @ W_V[h]^T == P @ (kv_lat @
           W_V[h]^T). W_K/W_V are views of kv_b_proj.weight — grads flow
           into the same parameter (the unused kv_b_proj forward output is
-          a dead branch, pruned by autograd; v1 keeps that matmul for the
-          gate path — TODO skip in pure-kernel mode).
+          a dead branch, pruned by autograd).
         """
         h, dq = q.shape[2], q.shape[3]
         assert dq == self.qk_nope and self.kv_lora_rank == 512, (
             "sfmla path needs qk_nope==256 / kv_lora_rank==512 "
             f"(got {dq}/{self.kv_lora_rank})")
+        L = self.indexer.index_topk                       # pool-token width
+        t0, _ = v10_dsa_sfmla.split_for_kernel(topk, L)
+        if t0 >= sq:
+            raise ValueError(
+                f"sfmla split: no row has >= {L} valid slots "
+                f"(max n = {int((topk[0] >= 0).sum(-1).max())}); "
+                "falling back to chunked path")
+
+        # early rows [0, t0): chunked path, full kv, unchanged semantics
+        out_early = None
+        if t0 > 0:
+            out_early = self._forward_chunked(
+                q[:t0], k_nope, v, topk[:, :t0], t0)
+
+        # late rows [t0, S): kernel, absorbed-recast, uniform tlen = L
         W = self.kv_b_proj.weight.view(
             h, 2, self.qk_nope, self.kv_lora_rank)
         w_k, w_v = W[:, 0], W[:, 1]                        # [h,256,512] each
-        q_nope_b = q.permute(1, 0, 2, 3)                   # [B,S,h,256]
+        q_late = q[t0:].permute(1, 0, 2, 3)                # [B,Sq,h,256]
         kv_b = kv_lat.permute(1, 0, 2).unsqueeze(2).contiguous()  # [B,S,1,512]
-        out_b = v10_dsa_sfmla.absorbed_sfmla(
-            q_nope_b, w_k, w_v, kv_b, topk, self.softmax_scale)   # [B,S,h,256]
-        return out_b.permute(1, 0, 2, 3).reshape(sq, bsz, h * self.v_head_dim)
+        out_late = v10_dsa_sfmla.absorbed_sfmla(
+            q_late, w_k, w_v, kv_b, topk[:, t0:],
+            self.softmax_scale, fixed_tlen=L)              # [B,Sq,h,256]
+        out_late = out_late.permute(1, 0, 2, 3).reshape(
+            sq - t0, bsz, h * self.v_head_dim).squeeze(1)  # [Sq, h*vd]
+
+        if out_early is None:
+            return out_late
+        return torch.cat([out_early, out_late], dim=0)     # [sq, h*vd]
+
+    def _sfmla_gate_rows(self, out, q, k_nope, v, topk):
+        """One-shot gate audit: worst rel over sampled LATE rows vs an
+        fp32 unabsorbed reference on the kernel's exact semantics (the
+        first-L slots — pools only, tail keys dropped by design).
+
+        out [sq, h*vd]; q [S,B,h,256]; k_nope [S,B,h,256]; v [S,B,h,vd];
+        topk [B,S,K']. Deterministic row sampling (quarters of the late
+        range); B=1. Cost: ~4 rows x L keys fp32 — negligible.
+        """
+        L = self.indexer.index_topk
+        sq = out.shape[0]
+        t0, _ = v10_dsa_sfmla.split_for_kernel(topk, L)
+        n_late = sq - t0
+        if n_late <= 0:
+            raise RuntimeError("sfmla gate: no late rows to audit")
+        rows = sorted({t0 + (n_late * i) // 4 for i in (1, 2, 3, 4)
+                       if t0 + (n_late * i) // 4 < sq})
+        k3 = k_nope[:, 0]                                  # [S, h, dq]
+        v3 = v[:, 0]                                       # [S, h, vd]
+        worst = 0.0
+        for t in rows:
+            sel = topk[0, t, :L].long()                    # [L]
+            if not bool((sel >= 0).all()):
+                raise RuntimeError(
+                    f"sfmla gate: sampled row {t} has -1 inside the "
+                    "first-L slots (split invariant broken)")
+            kg = k3.index_select(0, sel).float()           # [L, h, dq]
+            vg = v3.index_select(0, sel).float()           # [L, h, vd]
+            qg = q[t, 0].float()                           # [h, dq]
+            sc = torch.einsum('hd,lhd->hl', qg, kg) * self.softmax_scale
+            p = torch.softmax(sc, dim=-1)
+            ref = torch.einsum('hl,lhd->hd', p, vg).reshape(-1)  # [h*vd]
+            d = (out[t].float() - ref).abs().max().item()
+            worst = max(worst, d / (ref.abs().max().item() + 1e-9))
+        return worst
 
     def _forward_chunked(self, q, k_nope, v, topk, sq):
         """V10.5 gathered-sparse chunked path (verbatim, methodized).
