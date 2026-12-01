@@ -40,14 +40,17 @@ hop k 输入: (mix_k, e(x_{t+k-1}))
 
 教师对齐态来源：`dec[t+k-1]`——TV 块 586 行用的**同一张表**（hqueue 全序列教师态，窗口加载时已在内存），零新数据源、零新捕获管线。
 
-## 3. 改动位置（精确到行；全部收敛在 v10_trainer.py 一个文件）
+## 3. 改动位置（v3：新增 v10_hsm.py 模块 + v10_trainer.py 四个胶水点）
 
 | # | 位置 | 改动 | 量 |
 |---|---|---|---|
-| 1 | ~407（`tv_w` 解析旁） | 增 `GLM53_V10_HSM` / `GLM53_V10_HSM_P_OWN` 旋钮解析 | +4 行 |
-| 2 | 480-483（mtp 调用前） | 插入混块：`th` 切片垫尾 + 逐位置伯努利 + `where` → `h_in`；mtp 调用改传 `h_in` | +12 行 |
-| 3 | 584-598（TV 块内） | `mref` 已算出，加教师 argmax 比较 → `_last_chain_agreedy` | +8 行 |
-| 4 | 1436-1439（日志拼装） | `extra` 增 `" ag=..."` | +3 行 |
+| 0 | scripts/v10/v10_hsm.py（**新文件**） | vendor `_mix_hidden_state_history`（§12a 溯源，偏差 ①②③）+ `_hsm_p_own(k)` 调度（常数预排）+ 旋钮解析 + `mix_hop_input()` 包装；torch-only、mcore import 带守卫 → 工作站 pytest 免装 mcore 可跑（§13 T1 的前提） | ~110 行（其中 ~54 行为上游原文） |
+| 1 | v10_trainer.py ~407（`tv_w` 解析旁） | `from v10_hsm import hsm_config` + 调用 | +2 行 |
+| 2 | v10_trainer.py 482-483（mtp 调用前） | `h_in = mix_hop_input(h_prev, dec, k, tp_group)` if 分支；mtp 调用改传 `h_in` | +6 行 |
+| 3 | v10_trainer.py 584-598（TV 块内） | `mref` 已算出，加教师 argmax 比较 → `_last_chain_agreedy` | +8 行 |
+| 4 | v10_trainer.py 1436-1439（日志拼装） | `extra` 增 `" ag=..."` 与 `" hsm=..."` | +3 行 |
+
+（部署惯例不变：scripts/v10 目录整体落 .92——trainer 本就 import 六个本地模块，v10_hsm.py 随目录走。）
 
 **明确不动（负空间，与改动同等重要）：**
 - 446（链初始化 `h_prev=dec.detach()`）、499 & 599（链传播）——链几何一字不动
@@ -78,7 +81,7 @@ h_prev = d_k                                      # 599 原样
 ```
 
 **v3 修订（2026-12-01 复用化——"不重复造轮子"）：**
-1. **核心混合逻辑 = mcore `_mix_hidden_state_history` 原文 vendor**（溯源 §12a），已记录偏差仅 2 处：① `p_newest` 调度偏置参数（None → 上游逐位等价）；② `num_older==1` 快路径（跳过 stack+gather，省 1.34G 峰值）。
+1. **核心混合逻辑 = mcore `_mix_hidden_state_history` 原文 vendor**（溯源 §12a），已记录偏差仅 3 处：① `p_newest` 调度偏置参数（None → 上游逐位等价）；② `num_older==1` 快路径（跳过 stack+gather，省 1.34G 峰值）；③ mcore import 守卫（无 mcore 环境回退 nullcontext + 本地 group shim——仅测试环境生效，生产零行为差异）。
 2. **RNG = mcore 自有机制直接复用，零新代码**：vendor 函数内建 `rng_tracker.fork(get_data_parallel_rng_tracker_name())`；本栈 (a) 训练器 :701 已调 `model_parallel_cuda_manual_seed(1234)` 初始化 tracker，(b) `npu_shim`（launch_ce_gate.py:40-48）已把 set_rng_state/manual_seed 补丁到 npu——TP 一致性 = mcore 原生保证（v2 的 CPU 生成器方案作废）。
 3. **零垫行兜底 = 上游内建**（`invalid_locations` 检测 → 回退 newest）——v2 手搓守卫行删除。
 4. **跳 1 不混**：上游同款（首深度无混合）✓。
@@ -96,7 +99,7 @@ h_prev = d_k                                      # 599 原样
 
 - **①的公式**（modelopt `hf_eagle.py` sparse_replace：`num_to_replace = max(1, seq_len // (2**ttt_step + 1))`，累积稀释语义）：p_own(k) = 1 − Π_{j=0}^{k−2} 2^j/(2^j+1)。
 - **③的公式** = mcore `mtp_hsm`（uniform over 完整 history，边际 k/(k+1)）——论文 MTP boosting（§6.4，即我们的几何）的主实现。我们不做全 history（内存，见 §5 附注）。
-- **默认 SCHED=unif（③）**：与原设计"默认先实现 uniform"一致，且贴合 mcore MTP 主线；**SCHED=esr（①）**备选；**const**：p_own(k) ≡ GLM53_V10_HSM_P_OWN（零点门 2 用 P_OWN=1.0）。三套数字 hop 2-3 完全相同（1/2, 2/3），hop 4-5 差 ≤0.04——主判定区（α₂/α₃）对调度不敏感。
+- **默认 SCHED=unif（③）**：与原设计"默认先实现 uniform"一致，且贴合 mcore MTP 主线；**SCHED=esr（①）**备选；**const**：p_own(k) ≡ GLM53_V10_HSM_P_OWN——**P_OWN=1.0 时调用方短路直返 `h_prev`**，零点门 2 升级为结构化保证（图全同 + 内存零增量）。三套数字 hop 2-3 完全相同（1/2, 2/3），hop 4-5 差 ≤0.04——主判定区（α₂/α₃）对调度不敏感。
 - 调度独立函数 `_hsm_p_own(k)`，`GLM53_V10_HSM_SCHED=unif|esr|const` 切换，扩展只动一处。
 
 ## 5. 内存工程账
@@ -204,7 +207,7 @@ if _hsgd_on and torch.rand(1).item() < _hsgd_p:
 - RNG tracker 基建在 0.18.2 齐备：`CudaRNGStatesTracker.fork`（random.py:298）、`get_data_parallel_rng_tracker_name`（:210）
 - 本栈 NPU 适配已就位：`npu_shim`（launch_ce_gate.py:26-48）把 `torch.cuda.set_rng_state/manual_seed(_all)` 与 mcore `tensor_parallel.random.set_rng_state` 全部改道 npu——vendor 函数的 fork 路径**零适配可用**；训练器 :701 `model_parallel_cuda_manual_seed(1234)` 已初始化 tracker
 
-**Vendor 源**：`_mix_hidden_state_history`（含 docstring与内建守卫）——NVIDIA/Megatron-LM main，`megatron/core/transformer/multi_token_prediction.py:107-160`，本地副本 `analysis\hsm_ref\mcore_multi_token_prediction.py`。许可证 Apache-2.0，provenance 头随 vendor 块入 v10_trainer.py。**已记录偏差仅 2 处**（§4 v3）：`p_newest` 偏置参数、`num_older==1` 快路径。
+**Vendor 源**：`_mix_hidden_state_history`（含 docstring与内建守卫）——NVIDIA/Megatron-LM main，`megatron/core/transformer/multi_token_prediction.py:107-160`，本地副本 `analysis\hsm_ref\mcore_multi_token_prediction.py`。许可证 Apache-2.0，provenance 头随 vendor 块入 v10_hsm.py。**已记录偏差仅 3 处**（§4 v3）：① `p_newest` 偏置参数、② `num_older==1` 快路径、③ mcore import 守卫（测试环境）。
 
 **接入面（v10_trainer.py 实测行号，2026-12-01 对码核实）**：混块插在 482-483 之间（ids_k roll 后、mtp 调用前）；教师态 `dec[sel+(k-1)]` 与 TV 块 586 行同源同表；链 446/499/599 不动；row_sel 生产路径 B=1、选中行 ~625——混合粒度（全 S 逐位置）与 mcore `(1, S, B, 1)` 索引形状一致。
 
@@ -212,3 +215,42 @@ if _hsgd_on and torch.rand(1).item() < _hsgd_p:
 - mcore `MultiTokenPredictionBlock.forward` 循环整体：我们的链循环承担 teacher-forced `ids_k`、hqueue 窗口、chunked TV/CE、row_sel 选择——社区循环没有我们的损失/数据几何，换用=推翻 V10 方法本体
 - modelopt EAGLE 插件：EAGLE TTT 包装器是另一种草稿范式（EAGLE ≠ GLM MTP 链），且容器未装
 - 升级容器 mcore 至 main 以直接 import：禁区（在跑环境）
+
+## 13. 测试用例（v3 补，2026-12-01；测试文件随分支同 commit 落地——红灯不入 main）
+
+分三层 + 判据引用：**T1** 工作站 CPU 单元（pytest `tests/test_v10_hsm.py`；v10_hsm.py 的偏差③ import 守卫使其免装 mcore 即可跑，工作站或 .92 容器皆可）；**T2** .92 NPU 烟测（cp500 后、分支落 .92 时，复用 v10_train_smoke.py 装载模式）；**T3** 仪表盘随烟测；**T4** = §9 A/B 判据（实验协议，不在测试代码范围）。三级零点门（§6）对应 T2.1/T2.2/T2.3。
+
+### T1 单元（test_v10_hsm.py，纯 CPU）
+
+| # | 用例 | 操作 | 期望 |
+|---|---|---|---|
+| T1.1 | 上游等价 | `p_newest=None`，S=65536，`manual_seed` 固定 | 均匀语义：自产比例 0.5±0.01；掩码与直接 `randint` 重放逐位相同 |
+| T1.2 | 偏置端点 | `p_newest=1.0` / `0.0` | =1.0 → 输出≡`h_prev` 逐位；=0.0 → 有效行≡`th`、零垫行≡`h_prev`（兜底仍生效） |
+| T1.3 | 零垫兜底 | S=8, k=3，`th` 尾 2 行置零 | 尾 2 行输出==`h_prev` 对应行；全程无 NaN |
+| T1.4 | 梯度双通 | mixed 输出对 `h_prev`/`th` 求 autograd.grad | grad(h_prev)=keep 掩码；grad(th)=¬keep∩有效行（对齐 modelopt 自测的 grad-preserved 模式） |
+| T1.5 | 调度精确 | `_hsm_p_own(k)`，k=1..5，三调度 | unif=[—,1/2,2/3,3/4,4/5]；esr=[—,1/2,2/3,11/15,103/135]；const=P_OWN×5。**Fraction 精确断言；实现必须预排常数或整数运算，禁浮点连乘漂移** |
+| T1.6 | 统计频率 | `p_newest=0.75`，S=65536×20 批 | 自产比例 0.75±0.01（二项 σ≈0.0017，>6σ 余量） |
+| T1.7 | 可复现 | 同种子两次调用 | 掩码逐位相同（manual_seed 重置法） |
+| T1.8 | 旋钮解析 | 三旋钮各合法/非法值 | 默认 (HSM=0, unif, 1.0)；非法 SCHED 拒绝并回退 const + 告警；HSM=0 时不触其他旋钮 |
+
+### T2 集成零点门（.92 NPU 烟测）
+
+| # | 用例 | 操作 | 期望 |
+|---|---|---|---|
+| T2.1 | 零点门 1 | HSM=0，同窗跑 `_chain_ce_loss` | 与 tag `v106-attempt4-running` 逐位一致（结构保证 + 实测） |
+| T2.2 | 零点门 2 | HSM=1, SCHED=const, P_OWN=1.0 | **短路直返 `h_prev`**（§4b）→ 图结构全同：loss/ce/acc/tv 逐位复现 attempt4，内存零增量 |
+| T2.3 | 零点门 3（真混烟测） | HSM=1, SCHED=unif, S=2048 小窗 | loss 有限、LoRA grad 有限非零、resv 预算内；各跳实测自产比例 ≈ k/(k+1)±0.03（记入日志） |
+| T2.4 | TP 一致 | 16 rank 本地 loss allgather 比对 | 逐位相同——专捕 npu_shim fork 路径失效模式；失败 → 报告 + 触发窗级硬币退化讨论，**不自动降级** |
+| T2.5 | 尾行免疫 | 掩码目标贴窗尾的窗口 | 尾 k−1 行 d_k 无 NaN/Inf（零向量不进 mtp 的回归） |
+| T2.6 | 重窗叠加 | 27166/107932/142799 路过 | resv ≤58G（§5 预估 57.9G）；>58G 先报告 |
+| T2.7 | 负空间纯度 | HSM=1 下跑 v10_chain_diag / eval | 输出与 HSM=0 逐位一致（216-239/1005/1493 不进分支） |
+
+### T3 仪表盘（随烟测）
+
+| # | 用例 | 期望 |
+|---|---|---|
+| T3.1 | a_greedy 正确性 | chunked 路径 vs 暴力全 softmax argmax 对照逐位相同（复用 test_v10_diag 的 chunked==dense 对拍模式） |
+| T3.2 | 日志行 | `ag=` 五值可解析；`hsm=` 状态字段（sched 实名）在场——可复现性回溯 |
+
+### T4 A/B 判据
+见 §9（10 步桶 α 逐桶对照 / 深跳 α₃₋₅ 改善 / K̄ 终裁）——实验协议，不属测试代码。
