@@ -205,8 +205,8 @@ def hsm_enabled():
 # ---- per-step observed own-fraction accumulator (§7 dashboard; the
 # trainer's rank-0 log line reads it via hsm_stats_line) ----
 _LAST_OWN = []
-_OBS_STRIDE = 16          # sampled equality probe: ~8k rows at S=131072,
-                          # ±0.01 at 6 sigma — dashboard-grade, cheap
+_OBS_TARGET = 4096        # sampled equality probe: ~4k rows at any S
+                          # (±0.008 at 6 sigma) — dashboard-grade, cheap
 
 
 def hsm_stats_line():
@@ -242,9 +242,11 @@ def mix_hop_input(h_prev, dec, k, hsm_cfg, tp_group=None):
     )
     # observed own-fraction: sampled bitwise-equality probe against h_prev
     # (rows selected as newest are exact copies; catches RNG/TP divergence
-    # in the field — T2.3/T2.4 read this from the logs)
+    # in the field — T2.3/T2.4 read this from the logs). Adaptive stride
+    # keeps ~4k sampled rows at any S (S=2048 -> stride 1, 131072 -> 32).
     with torch.no_grad():
-        _obs = float((h_in[::_OBS_STRIDE] == h_prev[::_OBS_STRIDE])
+        _stride = max(1, h_prev.shape[0] // _OBS_TARGET)
+        _obs = float((h_in[::_stride] == h_prev[::_stride])
                      .all(dim=-1).float().mean())
     _LAST_OWN.append(_obs)
     return h_in
