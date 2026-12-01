@@ -94,16 +94,18 @@ h_prev = d_k                                      # 链传播原样
 
 论文两模式 + 我们的二候选化简，三套调度数字：
 
-| hop k | ① ESR 累积补（形状取自 modelopt `sparse_replace`） | ② ESR 每跳独立 | ③ uniform（形状取自 mcore 全 history 边际） |
+| hop k | ① ESR 累积（= modelopt `sparse_replace` 原语义） | ② ESR 每跳独立（非官方语义，仅对照） | ③ uniform（= mcore 类边际） |
 |---|---|---|---|
 | 2 | 1/2 | 1/2 | 1/2 |
 | 3 | 2/3 | 2/3 | 2/3 |
 | 4 | 11/15 ≈ 0.733 | 4/5 = 0.8 | 3/4 = 0.75 |
 | 5 | 103/135 ≈ 0.763 | 8/9 ≈ 0.889 | 4/5 = 0.8 |
 
-- **①的公式**（modelopt `hf_eagle.py` sparse_replace 的累积补：`num_to_replace = max(1, seq_len // (2**ttt_step + 1))`，第 j 深度替换率 1/(2^j+1)，累积未被替换率 = Π_{j} 2^j/(2^j+1)）：p_own(k) = 1 − Π_{j=0}^{k−2} 2^j/(2^j+1)。
-- **③的形状**取自 mcore `mtp_hsm` 全 history 均匀抽取（池 = {teacher-final 态 + k−1 个 own 历史态}，第 k 深度池大小 k：newest 边际 1/k、非 newest 聚合 (k−1)/k；**原稿括注 "k/(k+1)" 为池大小差一误记，已删**）：本实现取 p_own(k) = (k−1)/k。
-- **定向说明（2026-12-01 补，重要）**：三套调度均为二候选池 {自产 d_{k−1}, 教师对齐 dec[t+k-1]} 上的 **own 多数定向**——官方池边际不直接适用（mcore 池非 {current-own, fresh-teacher} 二选一；modelopt 累积未被替换率随深度衰减至 ~0.24，本实现取其补）。代价：teacher 注入率 = 1−p_own 随深度**递减**（unif：1/2→1/5），深跳教师暴露最少。若 A/B 深跳（α₃₋₅）改善不足，**翻转定向**（teacher 随深度增：const P_OWN<0.5 可近似，或 inverted-unif p_own=1/k 一行改动）是第一顺位调度变体——不动链几何。
+- **①的公式（= modelopt `sparse_replace` 原语义，2026-12-01 源码核实）**：`hf_eagle.py:826-841`——输入流初值 = base 教师态（:501 `prepare_initial_hidden_states(base_outputs)`），每步把 **1/(2^j+1) 比例的位置改写为 draft 自产输出**（:838 `input[sel] = output[sel]`，未选中位置携带旧值）。深度 k 处：P(仍为教师态) = Π_{j=0}^{k−2} 2^j/(2^j+1)（随深度衰减 1/2→32/135≈0.24），P(自产某代际) = 1 − Π。**本实现 ① = 该公式原样**。
+- **③的公式（= mcore `mtp_hsm` 类边际，源码核实）**：主循环 :2938-3017——池 = {教师 h_0（逐深度 roll 对齐，:2970 注释）、自产 d_1..d_{k-2}（own 历史）、自产 d_{k-1}（newest）}，第 k 深度池大小 k、逐位置均匀抽取：**教师 1/k、own 类聚合 (k−1)/k**（类内：current 1/k + 历史 (k−2)/k；原稿括注 "k/(k+1)" 为池大小差一误记，已删）。本实现取 p_own=(k−1)/k、教师 1/k——**教师/own 切分与 mcore 一致**；类内构成差异：mcore 含陈旧谱（hop5 时 own 历史 60%），本实现仅最新代际 d_{k-1}（§5 内存约束的已备案化简）。
+- **②为非官方语义列**：modelopt 未选中位置携带旧值（粘滞），"每跳独立刷新"读法不是其语义；②仅作表内对照，SCHED 不可选。
+- **两官方实现的教师注入率均随深度衰减**（mcore 1/k、modelopt Π 2^j/(2^j+1)）——与本设计 §2"链传自产态、教师为锚"一致。（2026-12-01 早前"定向存疑/翻转定向"备注基于误读——modelopt 替换方向读反 + 与 mcore newest 边际错比——已撤销。）
+- **若 A/B 深跳（α₃₋₅）改善不足的第一顺位变体（修正版）**：向池内引入 own 历史候选（如 d_{k-2}，+1.0G@H=4096，预算 55.2+3.0≈58.2G 贴线需先评估）以近似 mcore 陈旧谱——**而非翻转定向**。
 - **默认 SCHED=unif（③）**：贴合 mcore MTP 主线形状；**SCHED=esr（①）**备选；**const**：p_own(k) ≡ GLM53_V10_HSM_P_OWN——**P_OWN=1.0 时调用方短路直返 `h_prev`**，零点门 2 升级为结构化保证（图全同 + 内存零增量）。三套数字 hop 2-3 完全相同（1/2, 2/3），hop 4-5 差 ≤0.04——主判定区（α₂/α₃）对调度不敏感。
 - 调度独立函数 `_sched_p_own(k, sched, p_own)`（Fraction 精确），`GLM53_V10_HSM_SCHED=unif|esr|const` 切换，扩展只动一处。
 
@@ -197,7 +199,7 @@ if _hsgd_on and torch.rand(1).item() < _hsgd_p:
 | mcore_multi_token_prediction.py | github.com/NVIDIA/Megatron-LM `megatron/core/transformer/multi_token_prediction.py` | `_initialize_hidden_state_mixing_rng_tracker` :86（种子 initial_seed+2^40+dp_rank，TP peers 共流）；`_mix_hidden_state_history` :107（per-token 均匀抽 + 零行兜底 :152-154）；`_roll_hidden_state_history` :488（逐深度 re-roll 对齐，注释："Older HSM entries predict earlier targets than the newest entry. Roll them once per depth so all candidates correspond to the same target"）；混合主循环 :2938-3017（门 = `mtp_hsm and self.training`；首深度不混合） |
 | mcore_transformer_config.py | 同仓库 TransformerConfig | `mtp_hsm` :126（"uniform per-token HSM… all aligned on the same target token… requires at least two MTP layers"）；`mtp_detach_heads` :121（HSGD 确定性变体） |
 | modelopt_config.py | github.com/NVIDIA/Model-Optimizer `modelopt/torch/speculative/config.py` | EAGLE：`eagle_mix_hidden_states` :693 + mode ∈ {sparse_replace, uniform_layer_sample} :700；MTP：`mtp_mix_hidden_states` :528（仅 uniform）；`eagle_base_lora_logits_detach_prob` :777 |
-| modelopt_hf_eagle.py | 同仓库 plugins/hf_eagle.py | ESR 实现 :826-841（**公式 :829 `num_to_replace = max(1, seq_len_s // (2**ttt_step + 1))`**）；uniform_layer_sample :820-825（history stack + gather，per-token 整向量抽取） |
+| modelopt_hf_eagle.py | 同仓库 plugins/hf_eagle.py | ESR 实现 :826-841（**公式 :829 `num_to_replace = max(1, seq_len_s // (2**ttt_step + 1))`**）；**替换方向 :838 = draft 自产输出写入输入流**（初值 :501 `prepare_initial_hidden_states(base_outputs)` = base 教师态；未选中位置携带旧值 → 教师占比随深度累积衰减）；uniform_layer_sample :820-825（history stack + gather，per-token 整向量抽取） |
 | modelopt_megatron_eagle.py | 同仓库 plugins/megatron_eagle.py | Megatron 版双模式 :1189-1239（TP broadcast 候选索引保 rank 一致；SP 分片处理） |
 
 线上锚点：[Model-Optimizer PR #3214](https://github.com/NVIDIA/Model-Optimizer/pull/3214)（commit d38c287 "Add uniform layer sampling as HSM mode in eagle training"）；其 CHANGELOG 注明 "the default `sparse_replace` mode preserves the existing mixing behavior"——即 **sparse_replace/ESR 是论文首发实现，uniform_layer_sample 为后补模式**；mcore 侧 `mtp_hsm` 随 [core v0.17.0](https://github.com/NVIDIA/Megatron-LM/releases/tag/core_v0.17.0) 代际发布。论文 [arXiv:2611.34092](https://arxiv.org/abs/2611.34092) §4.4 TOC 三小节（Uniform layer sampling / Exponential sparse replacement (HSM-ESR) / Implementation）与代码两模式一一对应。
