@@ -44,11 +44,11 @@ HSM_SEED = (1234 + (1 << 40)) % (2**63 - 1)
 
 torch.manual_seed(999)
 amb1 = torch.rand(8, device="npu")
-with _hsm_rng_context(_HSM_RNG_NAME):
+with _hsm_rng_context(_HSM_RNG_NAME, "npu"):
     a = torch.rand(8, device="npu")
-with _hsm_rng_context(None):                 # DP-name fallback
+with _hsm_rng_context(None, "npu"):          # DP-name fallback
     b = torch.rand(8, device="npu")
-with _hsm_rng_context(_HSM_RNG_NAME):
+with _hsm_rng_context(_HSM_RNG_NAME, "npu"):
     c = torch.rand(8, device="npu")
 amb2 = torch.rand(8, device="npu")
 
