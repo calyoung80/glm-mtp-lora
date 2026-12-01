@@ -1,6 +1,6 @@
 # V11-HSM 设计文档：Hidden State Mixing 改造（训练端状态暴露修复）
 
-- 状态：**代码完成 + .83 die8-15/TP=8 T2 烟测全绿（2026-12-01，§13.1+§13.2：T1 10/10、T2.1-T2.5 PASS，RNG 流审计闭环）；待 cp500 后补 T2.6/T2.7/T3.1 与 .92 TP=16/真实权重 parity；A/B 启动时序不变（cp500 → K̄ 评测 → 用户裁决）**
+- 状态：**代码完成 + .83 die8-15/TP=8 T2 烟测全绿（2026-12-01，§13.1+§13.2：T1 10/10、T2.1-T2.5 PASS，RNG 流审计闭环；§13.3 训练回路 PASS）；待 cp500 后补 T2.6/T2.7/T3.1 与 .92 TP=16/真实权重 parity；A/B 启动时序不变（cp500 → K̄ 评测 → 用户裁决）**
 - 日期：2026-12-01
 - 依据：DIAG7（V10_TRAIN.md §10.5.7）+ arXiv 2611.34092（NVIDIA，2026-11-25，v1 未评审）
 - 铁律：在跑的 attempt4 一根手指不动；本文档仅为 V11a 备案
@@ -248,7 +248,7 @@ if _hsgd_on and torch.rand(1).item() < _hsgd_p:
 |---|---|---|---|---|
 | T2.1 | 零点门 1 | HSM=0，同窗跑 `_chain_ce_loss` | 与 tag `v106-attempt4-running` 逐位一致（结构保证 + 实测） | **PASS**：4 层随机初始化迷你模型上 tag↔v11a 逐位同（代码等价）；attempt4 真实轨迹对拍待 .92 |
 | T2.2 | 零点门 2 | HSM=1, SCHED=const, P_OWN=1.0 | **短路直返 `h_prev`**（§4b）→ 图结构全同：loss/ce/acc/tv 逐位复现 attempt4，内存零增量 | **PASS**：与 HSM=0 逐位同（含 ag）+ `hsm=1.00×4` 短路自证；attempt4 数值复现待 .92 真实权重 |
-| T2.3 | 零点门 3（真混烟测） | HSM=1, SCHED=unif, S=2048 小窗 | loss 有限、LoRA grad 有限非零、resv 预算内；各跳实测自产比例 ≈ (k−1)/k±0.03（记入日志） | **PASS**：loss 分化（**13.908** vs 基线 13.852——偏差④复跑值，掩码真出 mtp-hsm-rng 种子流；修复前 13.892 为环境流伪影，§13.2）、自产 0.50/0.65/0.75/0.80 守律；**LoRA grad 有限非零未验**（迷你模型未装 LoRA）——待 .92 真实训练路径 |
+| T2.3 | 零点门 3（真混烟测） | HSM=1, SCHED=unif, S=2048 小窗 | loss 有限、LoRA grad 有限非零、resv 预算内；各跳实测自产比例 ≈ (k−1)/k±0.03（记入日志） | **PASS**：loss 分化（**13.908** vs 基线 13.852——偏差④复跑值，掩码真出 mtp-hsm-rng 种子流；修复前 13.892 为环境流伪影，§13.2）、自产 0.50/0.65/0.75/0.80 守律；**LoRA grad 有限非零已验**（§13.3 迷你训练回路：每步全有限且非零、loss 13.908→2.98、optimizer 实动参数、hsm 逐步重抽）——.92 真实权重路径仍待 |
 | T2.4 | TP 一致 | rank 间 loss 比对 | 逐位相同——专捕 npu_shim fork 路径失效模式；失败 → 报告 + 触发窗级硬币退化讨论，**不自动降级** | **PASS**：8-rank×4 跑 `rankuniform=1`（int64 位模式 allreduce）；16-rank 生产 parity 待 .92 |
 | T2.5 | 尾行免疫 | 掩码目标贴窗尾的窗口 | 尾 k−1 行 d_k 无 NaN/Inf（零向量不进 mtp 的回归） | **单元级 PASS**（T1.9）；窗口级 d_k NaN/Inf 待 .92 |
 | T2.6 | 重窗叠加 | 27166/107932/142799 路过 | resv ≤58G（§5 修正后预估 57.2G）；>58G 先报告 | 未执行——599G 真实 teacher 不入 .83，待 .92 |
@@ -347,3 +347,23 @@ NPU 全局生效）留待 cp500 后统一评估，不在本分支范围。
 线程穿透（`_mix → _hsm_rng_context → _npu_tracker_fork`），get/set_rng_state 全 device 限定
 （`probe_rng_device_83.py`：device 限定恢复逐位正确 a2==a3）。复跑 t23 loss 逐位不变
 （13.907706260681152）、GATE-1/2 PASS、rankuniform 4/4——对本配置是严格 no-op，仅消除隐患。
+
+## 13.3 迷你训练回路验证（2026-12-01 PM，.83，"是否可训练"触发，`b8d439e`）
+
+`deploy/smoke83/test_v11_train_83.py`：生产训练面完整回路——`_chain_ce_loss` + backward +
+AdamW + `GLM53_V10_MTP_LORA=1`（build_trainable → apply_lora(mtp, scope="mtp")：12 个 lora
+张量 / 6 注入点 / 其余 1272 张量冻结）+ `model.train()` + HSM=1 unif + TV_W=0.9，TP=8
+die8-15，S=2048 固定批（过拟合信号），15 步。
+
+- **第 1 步 loss = `13.907706260681152`**——与 T2.3 门锚点逐位一致（同批同种子同环境；
+  train() vs 门 harness 的 eval() 同值 ⇒ dropout=0，模式无关）；
+- **TRAIN-VERDICT PASS**：每步 loss 有限、LoRA grad 全有限且非零（gradmass 0.58~1.2e3）、
+  hsm 四值守 (k−1)/k±0.05 且**逐步变化**（`_LAST_OWN` 每步重置 + mtp-hsm-rng 流推进、无
+  陈旧统计）、8 rank loss 逐位一致（int64 位型 allreduce）、resv 漂移 +1.0G、
+  param_move=1.06e4（optimizer 实动 LoRA 权重）；
+- 固定批 loss 13.908→2.98（step 5-9 谷值；step 10+ 在 lr=5e-3 下过拟合振荡回 ~4.3，有限
+  稳定，属 32 行可训练集 + 高 lr 的正常行为——生产 `MTP_LORA_LR=1e-4`）；
+- **能力边界结论**：.83 **可跑训练回路级验证**（本节 + T1/T2 全绿）；**不可跑真实 A/B**——
+  cephfs 上权重/hqueue 虽可及（`/mnt/cephfs/weight/GLM-5.3-Flash-bf16`、`v104_hqueue` 1008
+  文件），但 ~590G bf16 需 TP16（TP8 ≈ 74G/die > 64G/die），.83 仅 8 空闲 die（die0-7 为
+  vLLM serve 占用）。真实 arm 留 .92（cp500 → K̄ → 用户裁决后启动）。
