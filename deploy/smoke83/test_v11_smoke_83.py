@@ -83,6 +83,18 @@ def main():
     from megatron.core.tensor_parallel.random import \
         model_parallel_cuda_manual_seed
     model_parallel_cuda_manual_seed(SEED)
+    # ---- mcore :82-104 faithful: dedicated 'mtp-hsm-rng' stream for HSM
+    # draws (isolated from the DP stream; TP peers share it). Registered
+    # before the loss; HSM=1 runs assert it took — no silent DP fallback.
+    if os.environ.get("GLM53_V10_HSM", "0") == "1":
+        from v10_hsm import register_hsm_rng_tracker
+        try:
+            from megatron.core import parallel_state as _mps_hsm
+            _dp_rank = _mps_hsm.get_data_parallel_rank()
+        except Exception:
+            _dp_rank = 0
+        assert register_hsm_rng_tracker(SEED, dp_rank=_dp_rank), \
+            "mtp-hsm-rng registration failed (tracker.add under shim?)"
 
     from v10_trainer import _chain_ce_loss  # the production surface
 

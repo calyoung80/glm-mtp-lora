@@ -30,10 +30,15 @@ Documented deltas from upstream — exactly three (§4 v3 revision):
      degrade to single-owner. Test-env only: with mcore present the
      upstream path runs verbatim (zero production behavior change).
 
-RNG: zero new seeds (§4 v3 rev 2, HSM_SEED retired). The vendor fn forks
-mcore's DP rng tracker; the trainer initializes it
-(model_parallel_cuda_manual_seed) and npu_shim routes it to NPU. TP
-consistency is mcore-native (T2.4 verifies at rank level).
+RNG (mcore-faithful, upstream :82-104): draws run on the dedicated,
+checkpointable 'mtp-hsm-rng' stream — seed = initial_seed + 2^40 +
+dp_rank, one per distinct-data rank; TP/CP peers share it, isolated
+from the DP stream. register_hsm_rng_tracker() creates it beside
+model_parallel_cuda_manual_seed (trainer/harness); mix_hop_input
+prefers it when registered. Unregistered hosts fall back exactly as
+before (mcore-less -> nullcontext; mcore-without-registration -> the
+DP stream). npu_shim routes add/fork to NPU (T2.4 verifies at rank
+level).
 """
 import os
 from contextlib import nullcontext
@@ -78,6 +83,43 @@ def _dp_tracker_name():
     if _tp is not None:
         return _tp.get_data_parallel_rng_tracker_name()
     return "data-parallel-rng"      # unreachable: stub is never initialized
+
+
+# ---- mcore :82-104: dedicated, checkpointable HSM RNG stream ----
+_HSM_RNG_NAME = 'mtp-hsm-rng'
+_HSM_RNG_SEED_OFFSET = 1 << 40
+_HSM_RNG_READY = False
+
+
+def register_hsm_rng_tracker(initial_seed, dp_rank=0):
+    """Upstream _initialize_hidden_state_mixing_rng_tracker, same law.
+
+    One dedicated HSM stream per distinct-data rank: seed =
+    (initial_seed + 2^40 + dp_rank) % (2**63 - 1) — upstream reads
+    torch.cuda.initial_seed() at model-init time; callers pass the seed
+    they gave model_parallel_cuda_manual_seed (identical value right
+    after that call). TP/CP peers share the stream (same dp_rank ->
+    same seed -> identical draws); GTP peers carry distinct
+    microbatches and would get distinct streams (we run no GTP).
+    Idempotent. Returns False — leaving mix_hop_input on the DP-stream
+    fallback — where megatron's tracker is unavailable or uninitialized
+    (CPU pytest, pre-init hosts).
+    """
+    global _HSM_RNG_READY
+    if _HSM_RNG_READY:
+        return True
+    try:
+        tracker = _rng_tracker()
+        if not tracker.is_initialized():
+            return False
+        if _HSM_RNG_NAME not in tracker.get_states():
+            seed = (int(initial_seed) + _HSM_RNG_SEED_OFFSET
+                    + int(dp_rank)) % (2**63 - 1)
+            tracker.add(_HSM_RNG_NAME, seed)
+        _HSM_RNG_READY = True
+        return True
+    except Exception:
+        return False
 
 
 def _mix_hidden_state_history(
@@ -225,6 +267,8 @@ def mix_hop_input(h_prev, dec, k, hsm_cfg, tp_group=None):
     returned verbatim, zero memory, zero RNG draws).
     hsm_cfg None (HSM=0) never reaches here — the trainer-side branch is
     gate 1.
+    Draws prefer the dedicated 'mtp-hsm-rng' stream when registered
+    (mcore :82-104); otherwise the vendored DP-stream default.
     """
     sched, p_own = hsm_cfg
     p = _sched_p_own(k, sched, p_own)
@@ -239,6 +283,7 @@ def mix_hop_input(h_prev, dec, k, hsm_cfg, tp_group=None):
     h_in = _mix_hidden_state_history(
         th.unsqueeze(0), h_prev,
         tp_group=tp_group, p_newest=float(p),
+        rng_tracker_name=_HSM_RNG_NAME if _HSM_RNG_READY else None,
     )
     # observed own-fraction: sampled bitwise-equality probe against h_prev
     # (rows selected as newest are exact copies; catches RNG/TP divergence
