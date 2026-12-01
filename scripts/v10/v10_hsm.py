@@ -38,7 +38,9 @@ Documented deltas from upstream — exactly four (§4 v3 revision):
      fn drives torch.npu set/get_rng_state directly with fork()'s exact
      semantics (switch -> draw -> write advanced state back -> restore
      ambient; probe_rng_primitive_83.py verifies the primitive restores
-     sequences bitwise). Non-NPU mcore hosts keep the upstream fork().
+     sequences bitwise). The switch is device-qualified to the mix's
+     draw device (probe_rng_device_83.py). Non-NPU mcore hosts keep the
+     upstream fork().
 
 RNG (mcore-faithful, upstream :82-104): draws run on the dedicated,
 checkpointable 'mtp-hsm-rng' stream — seed = initial_seed + 2^40 +
@@ -141,7 +143,7 @@ def _npu_available():
 
 
 @contextmanager
-def _npu_tracker_fork(tracker, name):
+def _npu_tracker_fork(tracker, name, device):
     """mcore fork() semantics on working NPU primitives (delta 4).
 
     switch -> draw -> write the advanced state back -> restore the
@@ -151,23 +153,30 @@ def _npu_tracker_fork(tracker, name):
     states through the shimmed torch.cuda.get_rng_state/manual_seed.
     Driving torch.npu set/get_rng_state directly restores the upstream
     stream contract on this platform.
+
+    device-qualified: the mix draws on `device` (torch.rand(device=...)
+    uses that device's generator), so the switch must target the SAME
+    device — otherwise a non-current draw device would silently fall
+    back to an un-switched generator (the no-op fork all over again).
+    probe_rng_device_83.py verifies device-kwarg restore is bitwise.
     """
-    orig = torch.npu.get_rng_state()
-    torch.npu.set_rng_state(tracker.states_[name])
+    orig = torch.npu.get_rng_state(device=device)
+    torch.npu.set_rng_state(tracker.states_[name], device=device)
     try:
         yield
     finally:
-        tracker.states_[name] = torch.npu.get_rng_state()
-        torch.npu.set_rng_state(orig)
+        tracker.states_[name] = torch.npu.get_rng_state(device=device)
+        torch.npu.set_rng_state(orig, device=device)
 
 
-def _hsm_rng_context(rng_tracker_name):
+def _hsm_rng_context(rng_tracker_name, device):
     """Resolve the vendored mix's draw context (upstream fork law).
 
     Uninitialized tracker (CPU pytest, pre-init) -> nullcontext, as
     upstream. NPU hosts -> _npu_tracker_fork (delta 4: the platform's
-    fork is a no-op). Other mcore hosts -> upstream fork() verbatim.
-    Unknown stream name raises, exactly like upstream fork().
+    fork is a no-op), targeting the mix's draw `device`. Other mcore
+    hosts -> upstream fork() verbatim. Unknown stream name raises,
+    exactly like upstream fork().
     """
     tracker = _rng_tracker()
     if not tracker.is_initialized():
@@ -176,7 +185,7 @@ def _hsm_rng_context(rng_tracker_name):
     if name not in tracker.get_states():
         raise Exception(f"cuda rng state {name} is not added")
     if _npu_available():
-        return _npu_tracker_fork(tracker, name)
+        return _npu_tracker_fork(tracker, name, device)
     return tracker.fork(name)
 
 
@@ -211,9 +220,9 @@ def _mix_hidden_state_history(
     sequence_owner_rank = (context_parallel_rank * sequence_parallel_size
                            + sequence_parallel_rank)
 
-    rng_context = _hsm_rng_context(rng_tracker_name)
-    draw_shape = (1, sequence_owner_count * sequence_length, batch_size, 1)
     device = newest_hidden_state.device
+    rng_context = _hsm_rng_context(rng_tracker_name, device)
+    draw_shape = (1, sequence_owner_count * sequence_length, batch_size, 1)
     with rng_context:
         if p_newest is None:
             # upstream draw law — bit-identical RNG consumption
