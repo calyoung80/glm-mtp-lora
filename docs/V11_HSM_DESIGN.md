@@ -1,6 +1,6 @@
 # V11-HSM 设计文档：Hidden State Mixing 改造（训练端状态暴露修复）
 
-- 状态：**设计稿（不立项——待 cp500 落地 + K̄ 评测后用户裁决）**
+- 状态：**设计稿已对照官方参考实现核对（2026-12-01，§12）；开发准备中——分支本地备好，A/B 启动时序不变（cp500 → K̄ 评测 → 用户裁决）**
 - 日期：2026-12-01
 - 依据：DIAG7（V10_TRAIN.md §10.5.7）+ arXiv 2611.34092（NVIDIA，2026-11-25，v1 未评审）
 - 铁律：在跑的 attempt4 一根手指不动；本文档仅为 V11a 备案
@@ -61,9 +61,17 @@ hop k 输入: (mix_k, e(x_{t+k-1}))
 # ---- V11 HSM: mix own chain state with teacher-aligned state ----
 # 只在训练链（_chain_ce_loss）生效；diag/eval 路径不进此分支
 if _hsm_on and k >= 2:
-    # 教师对齐态 dec[t+k-1]：尾部 k-1 位零垫（那些位置本就越界）
+    # 教师对齐态 dec[t+k-1]：尾部 k-1 位零垫（对齐 mcore roll 的实现惯例）
     th = torch.cat([dec[k - 1:], torch.zeros_like(dec[:k - 1])])
-    _keep = torch.rand(S, 1, 1, device=dec.device) < _hsm_p_own(k)
+    # RNG：CPU 确定性种子（含全局步数与 k）→ TP=16 全 rank 一致。
+    # mcore 用专用 rng tracker 'mtp-hsm-rng' + fork 达成同一目的
+    #（其种子 = initial_seed + 2^40 + dp_rank，TP peers 共流）；
+    # Ascend 栈不依赖 cuda rng tracker，取 CPU 等价实现。
+    _g = torch.Generator()                    # 每跳新建
+    _g.manual_seed(_hsm_seed + step * 1009 + k * 101)
+    _keep = torch.rand(S, 1, 1, generator=_g).to(dec.device) < _hsm_p_own(k)
+    # 零垫行兜底（mcore 同款守卫）：无效教师行强制用自产态，防零向量进 mtp
+    _keep = _keep | (th.abs().sum(-1, keepdim=True) == 0)
     h_in = torch.where(_keep, h_prev, th)
 else:
     h_in = h_prev
@@ -73,7 +81,26 @@ mtp_out = model.mtp(input_ids=ids_k, position_ids=pos_b,
 h_prev = d_k                                      # 599 原样
 ```
 
-`p_own(k)` 调度：论文有两种（uniform 层采样 / **ESR** 指数稀疏替换）。ESR 精确公式在论文 §4.4——**实现时必须拉全文落地到本节**，禁止凭 TOC 猜。默认先实现 uniform，调度留独立函数钩子。
+**v2 修订（2026-12-01，对照参考实现，§12）：**
+1. **零垫行兜底**：mcore `_mix_hidden_state_history` 对 rolled 尾部零行显式检测（`~older.any(dim=-1)`）并回退 newest（自产态）——原 sketch 会把零向量喂进 mtp，已加守卫。
+2. **TP 一致 RNG**：混合掩码必须全 TP rank 逐位一致（隐状态在 TP 间复制）。mcore 用 per-DP-replica RNG tracker；我们用 CPU 确定性种子（步数+k 派生），附带可复现性红利。
+3. **跳 1 不混**：mcore 首深度 `len(history)==1` 不混合——与原设计一致 ✓。
+
+## 4b. p_own(k) 调度（论文 §4.4 两模式，公式已从官方代码落地）
+
+论文两模式 + 我们的二候选化简，三套调度数字：
+
+| hop k | ① ESR 累积边际（modelopt `sparse_replace` 语义） | ② ESR 每跳独立 | ③ uniform-history 边际（mcore 语义） |
+|---|---|---|---|
+| 2 | 1/2 | 1/2 | 1/2 |
+| 3 | 2/3 | 2/3 | 2/3 |
+| 4 | 11/15 ≈ 0.733 | 4/5 = 0.8 | 3/4 = 0.75 |
+| 5 | 103/135 ≈ 0.763 | 8/9 ≈ 0.889 | 4/5 = 0.8 |
+
+- **①的公式**（modelopt `hf_eagle.py` sparse_replace：`num_to_replace = max(1, seq_len // (2**ttt_step + 1))`，累积稀释语义）：p_own(k) = 1 − Π_{j=0}^{k−2} 2^j/(2^j+1)。
+- **③的公式** = mcore `mtp_hsm`（uniform over 完整 history，边际 k/(k+1)）——论文 MTP boosting（§6.4，即我们的几何）的主实现。我们不做全 history（内存，见 §5 附注）。
+- **默认 SCHED=unif（③）**：与原设计"默认先实现 uniform"一致，且贴合 mcore MTP 主线；**SCHED=esr（①）**备选；**const**：p_own(k) ≡ GLM53_V10_HSM_P_OWN（零点门 2 用 P_OWN=1.0）。三套数字 hop 2-3 完全相同（1/2, 2/3），hop 4-5 差 ≤0.04——主判定区（α₂/α₃）对调度不敏感。
+- 调度独立函数 `_hsm_p_own(k)`，`GLM53_V10_HSM_SCHED=unif|esr|const` 切换，扩展只动一处。
 
 ## 5. 内存工程账
 
@@ -86,11 +113,15 @@ h_prev = d_k                                      # 599 原样
 - V11a 首个重窗过点时盯 resv；>58G **先报告**（不自动降级）
 - 退化方案（若顶线）：窗级硬币（标量开关，零额外张量，语义粗一档仍有效）
 
+**为何不做 mcore 全 history 版**：mcore `mtp_hsm` 保留并逐深度 re-roll 全部历史态（hop 5 需 4×[S,H] 历史 + roll 瞬态 ≈ 10G+），远超我们 ~6G 余量。二候选 {自产 d_{k-1}, 教师对齐 dec[t+k-1]} 是内存约束下的忠实化简：两者都是"对齐同一预测目标"的合法候选（mcore 语义确认），教师态表 TV 块 586 行已现成。
+
 ## 6. 旋钮与零点门禁
 
 ```
-GLM53_V10_HSM=0/1         # 总开关，默认 0
-GLM53_V10_HSM_P_OWN=1.0   # p_own 基准值，1.0 = 恒用自产态
+GLM53_V10_HSM=0/1          # 总开关，默认 0
+GLM53_V10_HSM_SCHED=unif   # unif=③k/(k+1)（默认）| esr=①累积边际 | const=常数 P_OWN
+GLM53_V10_HSM_P_OWN=1.0     # const 调度常数；1.0 = 恒用自产态（零点门 2）
+GLM53_V10_HSM_SEED=1234     # CPU RNG 基种子（TP 一致性见 §4 修订 2）
 ```
 
 双零点回归（房规三级，对齐 chunked 修复的验证纪律）：
@@ -120,11 +151,13 @@ if _hsgd_on and torch.rand(1).item() < _hsgd_p:
 
 我们 α₁ 已是最强项 → HSGD **不进 V11a 主臂**，只做可选对照。与 HSM 可组合（论文允许）。
 
+参考实现锚点：mcore 的确定性变体 = `mtp_detach_heads`（TransformerConfig:121，"detach MTP head inputs from the main model graph"——状态通路 :2935 + 嵌入通路 :1947/:1972 双 detach）；modelopt LoRA 路径的随机 detach = `eagle_base_lora_logits_detach_prob`（默认 0.5，"dropout regularization on the eagle-loss-to-LoRA gradient path through logits"）。另：mcore :1931 有按条件位 detach 嵌入的先例（`where(valid, emb, emb.detach())`）。
+
 ## 9. A/B 实验协议（V11a）
 
 - **前提时序**：cp500（12-02 ~23:00）→ K̄ 评测（用户独立裁决，绝不捆绑）→ V11a 立项
 - **配方**：与 attempt4 全同（0.1CE + 0.9TV、β=0.6、LoRA rank-16、500 步、同窗口序列重 HIT hqueue——池是静态缓存，第二遍可行）
-- **唯一变量**：`GLM53_V10_HSM=1`（P_OWN 取论文 ESR 或 uniform 默认）
+- **唯一变量**：`GLM53_V10_HSM=1`（默认 SCHED=unif；见 §4b）
 - **裁决指标**：
   a. 10 步桶 α 曲线 vs attempt4 同步数逐桶（首要）
   b. 深跳 α₃₋₅ 改善幅度（HSM 的直接靶区；attempt4 现值 0.19/0.13/0.10）
@@ -135,9 +168,9 @@ if _hsgd_on and torch.rand(1).item() < _hsgd_p:
 
 | 项 | 状态 | 处置 |
 |---|---|---|
-| ESR 公式 | 未拉论文 §4.4 全文 | 实现时拉全文，公式回填本档 §4 |
+| ESR 公式 | **已落地**（2026-12-01 从 modelopt/mcore 源码提取，§4b；论文 §4.4 原文 HTML 被工具截断，以代码为准） | 无遗留 |
 | LoRA rank-16 容量 | 未验证（论文 boosting 是全参 MTP 模块） | V11a 顺带观察；若 HSM 增量被 rank 封顶 → 全参 V11b 的立项证据 |
-| 论文成色 | v1 六天、未评审；作者 = NVIDIA Megatron 班底（Shoeybi/Patwary/Rouhani），实现声称已进 Megatron-LM + Model Optimizer（可独立核验） | 可信度中高；等复现，不阻塞设计 |
+| 论文成色 | v1 六天、未评审；作者 = NVIDIA Megatron 班底（Shoeybi/Patwary/Rouhani） | **已核验**：mcore `mtp_hsm` + modelopt `eagle_mix_hidden_states(_mode)` 双双合并主线（源码在档 §12）；可信度上调；等复现结果 |
 | token 暴露残余 | 论文不修，我们不修 | cacc/tv 上界性质维持；K̄ 评测终裁 |
 | 时序 | attempt4 在跑（step ~14x/500） | 铁律不动在跑进程；代码分支本地备好，cp500 落地后再推 .92 |
 
@@ -147,3 +180,19 @@ if _hsgd_on and torch.rand(1).item() < _hsgd_p:
 - 不做流式教师修复（账上另记：它是 hqueue 池扩容的前置，不是 V11a 的前置）
 - 不动 chenhao 的任何东西
 - 不在 attempt4 结束前向 .92 推送任何训练器改动
+
+## 12. 参考实现档案（2026-12-01 狩猎落地，本地 `analysis\hsm_ref\`）
+
+回答"论文有没有可参考的实例代码"：**有——两处官方实现均已合并主线，源码已落地本地五份。**
+
+| 本地文件 | 来源 | 关键锚点 |
+|---|---|---|
+| mcore_multi_token_prediction.py | github.com/NVIDIA/Megatron-LM `megatron/core/transformer/multi_token_prediction.py` | `_initialize_hidden_state_mixing_rng_tracker` :86（种子 initial_seed+2^40+dp_rank，TP peers 共流）；`_mix_hidden_state_history` :107（per-token 均匀抽 + 零行兜底 :152-154）；`_roll_hidden_state_history` :488（逐深度 re-roll 对齐，注释："Older HSM entries predict earlier targets than the newest entry. Roll them once per depth so all candidates correspond to the same target"）；混合主循环 :2938-3017（门 = `mtp_hsm and self.training`；首深度不混合） |
+| mcore_transformer_config.py | 同仓库 TransformerConfig | `mtp_hsm` :126（"uniform per-token HSM… all aligned on the same target token… requires at least two MTP layers"）；`mtp_detach_heads` :121（HSGD 确定性变体） |
+| modelopt_config.py | github.com/NVIDIA/Model-Optimizer `modelopt/torch/speculative/config.py` | EAGLE：`eagle_mix_hidden_states` :693 + mode ∈ {sparse_replace, uniform_layer_sample} :700；MTP：`mtp_mix_hidden_states` :528（仅 uniform）；`eagle_base_lora_logits_detach_prob` :777 |
+| modelopt_hf_eagle.py | 同仓库 plugins/hf_eagle.py | ESR 实现 :826-841（**公式 :829 `num_to_replace = max(1, seq_len_s // (2**ttt_step + 1))`**）；uniform_layer_sample :820-825（history stack + gather，per-token 整向量抽取） |
+| modelopt_megatron_eagle.py | 同仓库 plugins/megatron_eagle.py | Megatron 版双模式 :1189-1239（TP broadcast 候选索引保 rank 一致；SP 分片处理） |
+
+线上锚点：[Model-Optimizer PR #3214](https://github.com/NVIDIA/Model-Optimizer/pull/3214)（commit d38c287 "Add uniform layer sampling as HSM mode in eagle training"）；其 CHANGELOG 注明 "the default `sparse_replace` mode preserves the existing mixing behavior"——即 **sparse_replace/ESR 是论文首发实现，uniform_layer_sample 为后补模式**；mcore 侧 `mtp_hsm` 随 [core v0.17.0](https://github.com/NVIDIA/Megatron-LM/releases/tag/core_v0.17.0) 代际发布。论文 [arXiv:2611.34092](https://arxiv.org/abs/2611.34092) §4.4 TOC 三小节（Uniform layer sampling / Exponential sparse replacement (HSM-ESR) / Implementation）与代码两模式一一对应。
+
+**对齐语义验证（本档最重要的结论之一）**：mcore :2970 注释证实我们 `dec[t+k-1]` 的选法 = 官方"逐深度 roll 对齐到同一预测目标"的等价实现——我们用 TV 块现成表切片，不引入 roll；零垫尾部行官方同样显式兜底（:152-154 检测零行 → 回退 newest）。
