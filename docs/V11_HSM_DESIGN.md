@@ -254,3 +254,44 @@ if _hsgd_on and torch.rand(1).item() < _hsgd_p:
 
 ### T4 A/B 判据
 见 §9（10 步桶 α 逐桶对照 / 深跳 α₃₋₅ 改善 / K̄ 终裁）——实验协议，不属测试代码。
+
+## 13.1 T2 执行实录（2026-12-01，.83 die 8-15）
+
+**机器轨迹**：§13 原案 T2 落 .92（cp500 后）→ 会话中用户先授 .84（开发/测试，.92 保持纯净）→ .84 的
+`--device` die 子集模式撞 `dcmi -8020 "device is used"`（device_count=0；dmtp-train-build 持全 16 die
+句柄的共存语境）→ 用户改令 **.83 die 8-15**（勘察：NPU0-3=dmtp-serve-p0d 的 VLLMWorker×8 各 52.7G，
+NPU4-7 全空=我们所得；`glm-5.3-train` 泊 2 周提供本地房规范本）。
+
+**rig 规格**（已入库 `deploy/smoke83/`，branch `v11a-hsm` @502a3cf）：
+- 容器 `glm53-train-v83-smoke`：**privileged 房规**（照抄 .83 上跑了 2 周的 glm-5.3-train：[] devices + 标准
+  Ascend 挂载）——非 dmtp 的 --device 子集式（.84 翻车模式）；
+- die 限制：`ASCEND_RT_VISIBLE_DEVICES=8..15` **按 exec 注入**（T1 等 CPU 活免掩码）；实测
+  device_count()=8 ✓；
+- 镜像 `.92 权威 e19d5002c713` 经 .84 socket 直拷（24.1G；.83 原 snap=e25591f5 保留为 snap-83old，
+  运行中的 glm-5.3-train 按 ID 持镜像不受影响）；
+- 双树 md5 对账：tag `ca850085…`（v10_trainer）= .92 attempt4 运行态；v11a `7e6adbe8…`/`075c8f17…`
+  （v10_trainer/v10_hsm）= 工作站分支态；
+- `V10_VENDOR_DIR=/data/v83work/vendor_mini`（.92 vendor_bf16/config.json 拉取，5938B）。
+
+**判决**（S=2048、4 层截断随机初始化、K=5、TV_W=0.9、TP=8×8 进程、inline teacher）：
+
+| 门 | 判决 | 数值锚点 |
+|---|---|---|
+| T2.1 GATE-1 | **PASS** | tag vs v11a-HSM0：loss=`13.851648330688477`、ce/tv 五跳逐位同 |
+| T2.2 GATE-2 | **PASS** | HSM0 vs const1.0 全同（含 ag 逐位）+ `hsm=1.00×4` 短路自证 |
+| T2.3 | **PASS** | unif：loss=`13.892289161682129`≠基线；实测自产 `0.50/0.67/0.75/0.82` vs (k−1)/k |
+| T2.4 | **PASS** | 4/4 `rankuniform=1`（int64 位模式 allreduce；混合激活下 8 rank 逐位同） |
+| T2.5 | **PASS** | T1.9 单元级（§13 表尾行免疫下沉为 T1 断言；9/9 ALL-PASS） |
+| T2.6 | 延后 | .92 cp500 后（599G teacher 不入 .83；§5 resv 预算仍待真模型验证） |
+
+**三轮 postmortem**（全在 harness/驱动侧，分支代码零改）：
+1. r1 `V10_VENDOR_DIR` 默认路径 .83 不存在 → vendor_mini；
+2. r2 **零 γ 初始化**：1-D 参数全清零使 teacher 输出≡0 → th 全零行触发上游 invalid-row 守卫 →
+   全行强制 own → mix no-op（obs=1.00、loss≡基线、五跳 ce 逐位同的假象）。修正：norm scale 初始化为
+   1。`probe_rng_83.py` 隔离复现证明 mix+fork 本体健康（fork 内 rand mean=0.50；k=2 obs 0.4766、
+   k=3 obs 0.5977）——**npu_shim fork 路径 NPU 实证健康，原挂账疑问销案**；
+3. r3 HCCL allreduce 无 fp64 → int64 位模式（正 double 位序=数值序，min==max==self 即逐位判）；
+   并发打印混杂日志行 → rank-0-only、barrier 后单行 `T2RESULT`。
+
+**遗留**：T2.7（负空间纯度）与 T3.1（a_greedy chunked vs dense 对拍）随 .92 落地补跑——前者需
+v10_chain_diag/eval 环境，后者在 S=2048/n≈32 时分块平凡成立、真分辨率在 128k。
