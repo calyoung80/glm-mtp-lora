@@ -170,3 +170,23 @@ def test_t1_8_knob_parsing():
     for k in ("GLM53_V10_HSM", "GLM53_V10_HSM_SCHED",
               "GLM53_V10_HSM_P_OWN"):
         env.pop(k, None)
+
+
+def test_t1_9_tail_immunity():
+    """§13 T2.5 at unit level: the teacher slice's zero-pad tail (LAST
+    k-1 rows of th — rows whose target t+k-1 falls beyond S) must fall
+    back to own via the upstream invalid-row guard — no zero rows may
+    leak into the chain input, at any schedule and any draw."""
+    g = torch.Generator().manual_seed(5)
+    dec = torch.randn(128, 1, 8, generator=g)
+    h_prev = torch.randn(128, 1, 8, generator=g)
+    for sched, p in (("unif", 1.0), ("esr", 1.0), ("const", 0.0),
+                     ("const", 0.3)):
+        for k in (2, 3, 5):
+            torch.manual_seed(k * 10)
+            h_in = mix_hop_input(h_prev, dec, k, (sched, p))
+            assert torch.equal(h_in[-(k - 1):], h_prev[-(k - 1):]), \
+                f"tail leak: sched={sched} p={p} k={k}"
+            # zero rows anywhere in the output are a leak by definition
+            assert not (h_in == 0).all(dim=-1).any(), \
+                f"zero row leaked: sched={sched} p={p} k={k}"
