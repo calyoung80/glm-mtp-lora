@@ -153,6 +153,28 @@ def _metadata(n_heads, S, S_kv, K, tlen, device):
     return md
 
 
+def _canonical_strides(t):
+    """Force packed row-major strides even across size-1 dims.
+
+    torch's is_contiguous() ignores the stride of size-1 dims, so a view
+    like [S,1,512].permute(1,0,2).unsqueeze(2) reports "contiguous" while
+    carrying stride[0]=512 (lazy); the CANN tiling CheckContiguous reads
+    stride[0] literally and requires the packed S*N*D for BSND — EZ0037
+    "Ori_kv only support non-continuous keying on the 0-axis" (reproduced
+    2026-12-02 .84 gate-run step 1: standalone fresh tensors pass, the
+    trainer's permuted kv fails). reshape round-trip yields canonical
+    strides without copying (dense) or with one copy (gapped).
+    """
+    expected = [1] * t.dim()
+    acc = 1
+    for d in range(t.dim() - 1, -1, -1):
+        expected[d] = acc
+        acc *= t.shape[d]
+    if list(t.stride()) == expected:
+        return t
+    return t.reshape(-1).reshape(t.shape)
+
+
 class _SparseFlashMlaFn(torch.autograd.Function):
     """autograd wrapper around the fused fwd/grad op pair.
 
@@ -170,9 +192,12 @@ class _SparseFlashMlaFn(torch.autograd.Function):
         # LAYOUT GUARD: the raw op is only verified on contiguous operands
         # (probe 13k13-A vs the wiring test: identical geometry+content
         # passes contiguous and fails with einsum-produced permuted
-        # views — the kernel reads strides literally). Normalize here.
-        q_abs = q_abs.contiguous()
-        kv = kv.contiguous()
+        # views — the kernel reads strides literally). Normalize here —
+        # including the size-1-dim lazy-stride case (.contiguous() alone
+        # is a no-op there; see _canonical_strides).
+        q_abs = _canonical_strides(q_abs.contiguous())
+        kv = _canonical_strides(kv.contiguous())
+        idx = _canonical_strides(idx.contiguous())
         out, lse = cot.sparse_flash_mla(
             q_abs, ori_kv=kv, sinks=sinks, metadata=md,
             softmax_scale=scale, cmp_ratio=1,
@@ -190,7 +215,8 @@ class _SparseFlashMlaFn(torch.autograd.Function):
         import cann_ops_transformer as cot
         q_abs, kv, idx, tlen, out, lse = ctx.saved_tensors
         res = cot.sparse_flash_mla_grad(
-            q_abs, dout.contiguous(), out, lse,
+            _canonical_strides(q_abs), _canonical_strides(dout.contiguous()),
+            out, lse,
             ori_kv=kv, cmp_kv=None,
             ori_sparse_indices=idx, cmp_sparse_indices=None,
             ori_topk_length=tlen,
