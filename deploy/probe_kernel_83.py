@@ -16,8 +16,10 @@ t0 = 64
 SQ = S - t0
 
 q_nope = torch.randn(1, SQ, H, DQ, device=dev).to(torch.bfloat16)
+q_nope.requires_grad_(True)
 w = torch.randn(H, 2, DQ, DL, device=dev).to(torch.bfloat16) * 0.03
-w_k, w_v = w[:, 0].contiguous(), w[:, 1].contiguous()
+w_k = w[:, 0].contiguous().requires_grad_(True)
+w_v = w[:, 1].contiguous().requires_grad_(True)
 
 # TRAINER provenance: [S,B,512] -> permute -> unsqueeze -> contiguous()
 # (the lazy-stride case that produced EZ0037 before the fix)
@@ -34,4 +36,5 @@ assert out.shape == (1, SQ, H, DQ), out.shape
 # grad path too (backward call contract)
 out.sum().backward()
 torch.npu.synchronize()
+assert q_nope.grad is not None and q_nope.grad.shape == q_nope.shape
 print("PROBE-KERNEL-83-OK: fwd+bwd on lazy-stride kv, out", tuple(out.shape))
