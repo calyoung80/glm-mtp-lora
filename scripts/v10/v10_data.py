@@ -121,6 +121,9 @@ class McoreBatcher:
             for b, m in enumerate(mask_list):
                 lm[b, :m.shape[0]] = m
             out["loss_mask"] = lm.to(self.device)
+        # V10.4 h-dump: expose dataset row ids of this batch so the
+        # trainer can load matching h_row_{id:06d}.safetensors files.
+        out["row_ids"] = list(idxs)
         return out
 
     # mcore schedule contract: next(data_iterator) → (data, loss_mask)
