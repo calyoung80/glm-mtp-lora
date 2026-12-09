@@ -21,6 +21,7 @@ TP — V8's lora-Column gap (mapping §8.8) avoided by construction.
 """
 import math
 import os
+import warnings
 
 import torch
 from torch.utils.checkpoint import checkpoint as _torch_checkpoint
@@ -29,7 +30,11 @@ from megatron.core import tensor_parallel
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
 
+import v10_dsa_sfmla
 from v10_modules import GlmRMSNorm, causal_ends_from_mask
+
+# one-shot state for GLM53_V10_DSA_KERNEL=gate (per process)
+_SFMLA_GATE = {"done": False}
 
 # ---------------------------------------------------------------------------
 # kpool reference-torch functions (ported from reference/mcore020/dsa.py)
@@ -463,60 +468,47 @@ class V10DSAAttention(MegatronModule):
             if bsz != 1:
                 raise NotImplementedError(
                     "gathered sparse DSA path is B=1 (trainer contract)")
-            # Scatter-0.0-only semantics preserved WITHOUT the [B,S,sk] -inf
-            # tensor (68.7GiB at S=131072): the gathered set per row = the
-            # topk indices (clamped, so invalid -1 slots point at key 0)
-            # PLUS an explicit key-0 column, each contributing its real
-            # score — exactly the dense path's row content.
-            idx = topk.clamp(min=0).to(torch.long)
 
-            out = torch.empty(sq, self.tp_heads * self.v_head_dim,
-                              dtype=v.dtype, device=x.device)
-            # key-0 column appended per row: the clamped -1 slots all point
-            # at key 0, so the gathered set must contain it for the softmax
-            # to match the dense path exactly.
-            CH = int(os.environ.get("GLM53_V10_ATTN_CHUNK", "512"))
-            # B=1: [S,1,h,d] -> [h,S,d] (permute views, no copies)
-            v3 = v[:, 0].permute(1, 0, 2)                     # [h, S, vd]
-            k3 = k_nope[:, 0].permute(1, 0, 2)                # [h, S, qk]
-            # V10.5-memfix (2026-11-27, 96 Arm-1 OOM at old line 398): the
-            # single-shot gather + fp32 upcast [h, ch, nk, qk] peaks at
-            # ~1.5G per transient (bf16 gather ~0.5G + fp32 cast ~1.0G) and
-            # hit the 61G die wall inside the backward recompute. Both
-            # einsums contract per-(h, c) rows — h is a pure batching axis —
-            # so slicing the gather/cast/einsum over h is BIT-IDENTICAL
-            # (same operand values, same per-element reductions) while
-            # capping the transient at HS heads instead of all H.
-            # GLM53_V10_DSA_HSLICE: heads per slice (default 1; 0 = all =
-            # legacy single-shot behavior).
-            HS = int(os.environ.get("GLM53_V10_DSA_HSLICE", "1"))
-            H = k3.shape[0]
-            HS = H if HS <= 0 else min(HS, H)
-            # V10.5-memfix-v2: wrap each chunk in a checkpoint — the einsum
-            # backward would otherwise RETAIN the fp32 kg (~1.03G/chunk at
-            # CH=512) + vg (~0.5G), which OOM'd the bwd-recompute (see
-            # _dsa_sparse_chunk docstring).
-            # GLM53_V10_DSA_RECHECKPOINT: 1 = non-reentrant (default),
-            # 2 = reentrant (fallback), 0 = off (v1 behavior).
-            # use_reentrant=False matters under mcore's outer (reentrant)
-            # checkpoint: the fwd runs with grad disabled there and the
-            # reentrant variant would refuse; nr passes through cleanly.
-            RE_CK = os.environ.get("GLM53_V10_DSA_RECHECKPOINT", "1")
-            _nr = RE_CK != "2"
-            for i0 in range(0, sq, CH):
-                sl = slice(i0, min(i0 + CH, sq))
-                if RE_CK != "0":
-                    out_blk = _torch_checkpoint(
-                        _dsa_sparse_chunk, q[sl], k3, v3, idx, i0, sl.stop,
-                        HS, self.softmax_scale, v.dtype, H, self.v_head_dim,
-                        use_reentrant=_nr)
-                else:
-                    out_blk = _dsa_sparse_chunk(
-                        q[sl], k3, v3, idx, i0, sl.stop, HS,
-                        self.softmax_scale, v.dtype, H, self.v_head_dim)
-                out[sl] = out_blk.permute(1, 0, 2).reshape(
-                    sl.stop - sl.start, self.tp_heads * self.v_head_dim)
-            out = out.unsqueeze(1)                             # [sq, 1, H]
+            # --- V10.7 §4: DSpark fused-kernel path (absorbed-recast) ---
+            # GLM53_V10_DSA_KERNEL: 0=off (default) / 1=on / gate=on+audit.
+            # Any failure falls back to the chunked path below (one-time
+            # loud warning) — the kernel path must never kill training.
+            kmode = None
+            if os.environ.get("GLM53_V10_DSA_KERNEL", "0") != "0":
+                if v10_dsa_sfmla.sfmla_available():
+                    kmode = v10_dsa_sfmla.kernel_mode()
+            if kmode:
+                try:
+                    out = self._forward_sfmla(
+                        q, k_nope, v, kv_lat, topk, sq, bsz)
+                    if kmode == "gate" and not _SFMLA_GATE["done"]:
+                        _SFMLA_GATE["done"] = True
+                        # gate: fp32 EXACT-semantics reference on sampled
+                        # LATE rows (first-L slots = pools; the kernel
+                        # drops the 0-3 tail keys by design, so comparing
+                        # against the chunked path would conflate the
+                        # intentional deviation with breakage). Validates
+                        # the whole absorbed chain (W_K/W_V + kernel +
+                        # un-absorb) at bf16 noise level.
+                        with torch.no_grad():
+                            worst = self._sfmla_gate_rows(
+                                out, q, k_nope, v, topk)
+                        _, rtol = v10_dsa_sfmla.gate_tolerances()
+                        if worst > rtol:
+                            raise RuntimeError(
+                                "sfmla gate FAIL: worst sampled-row rel "
+                                f"{worst:.5f} > rtol {rtol}")
+                        warnings.warn(
+                            "[v10_dsa] sfmla gate PASS: worst sampled-row"
+                            f" rel {worst:.5f} (fp32 first-L reference)")
+                    out = out.unsqueeze(1)                    # [sq, 1, H*vd]
+                    out, bias = self.o_proj(out)
+                    return out, bias
+                except Exception as e:                        # noqa: BLE001
+                    v10_dsa_sfmla._disable(e)
+
+            out = self._forward_chunked(q, k_nope, v, topk, sq)
+            out = out.unsqueeze(1)                            # [sq, 1, H*vd]
             out, bias = self.o_proj(out)
             return out, bias
 
@@ -541,6 +533,161 @@ class V10DSAAttention(MegatronModule):
         out = out.permute(2, 0, 1, 3).reshape(sq, bsz, -1).contiguous()
         out, bias = self.o_proj(out)
         return out, bias
+
+    def _forward_sfmla(self, q, k_nope, v, kv_lat, topk, sq, bsz):
+        """DSpark kernel path (V10.7 §4, design A split-call) — absorbed-recast.
+
+        q [S,B,h,256]; k_nope/v [S,B,h,256] (unabsorbed explicit k/v —
+        the early-row chunked part and the gate reference need them);
+        kv_lat [S,B,512]; topk [B,S,K'] int32. Returns [sq, h*vd] bf16
+        (pre-o_proj, same contract as _forward_chunked; B=1).
+
+        SPLIT-CALL (V10.7 4e(8) design A, user-approved 2026-12-02): the
+        op build only accepts uniform tlen, so a single call cannot carry
+        the production's varying row lengths. Split instead:
+          - rows [0, t0): chunked path (unchanged arm semantics — these
+            are the early rows with n < L; ~1.6% of S at production
+            geometry; cheap because their topk rows are short)
+          - rows [t0, S): kernel call, Sq = S-t0 < Skv = S, uniform
+            tlen = L = index_topk (the pool-token width). Rows with
+            n > L (0-3 always_select_tail keys at slots [L, K')) DROP
+            those tail keys by design — the approved option-(A)
+            semantics deviation vs the chunked/arm path.
+        t0 = first row of the maximal suffix where every row has
+        n >= L (split_for_kernel; data-driven, no geometry assumptions).
+
+        Absorb algebra (associativity of the unabsorbed dot product):
+          score = (q_nope @ W_K[h]) . kv_lat * scale == q_nope . (W_K[h] @
+          kv_lat) * scale; out = (P @ kv_lat) @ W_V[h]^T == P @ (kv_lat @
+          W_V[h]^T). W_K/W_V are views of kv_b_proj.weight — grads flow
+          into the same parameter (the unused kv_b_proj forward output is
+          a dead branch, pruned by autograd).
+        """
+        h, dq = q.shape[2], q.shape[3]
+        assert dq == self.qk_nope and self.kv_lora_rank == 512, (
+            "sfmla path needs qk_nope==256 / kv_lora_rank==512 "
+            f"(got {dq}/{self.kv_lora_rank})")
+        L = self.indexer.index_topk                       # pool-token width
+        t0, _ = v10_dsa_sfmla.split_for_kernel(topk, L)
+        if t0 >= sq:
+            raise ValueError(
+                f"sfmla split: no row has >= {L} valid slots "
+                f"(max n = {int((topk[0] >= 0).sum(-1).max())}); "
+                "falling back to chunked path")
+
+        # early rows [0, t0): chunked path, full kv, unchanged semantics
+        out_early = None
+        if t0 > 0:
+            out_early = self._forward_chunked(
+                q[:t0], k_nope, v, topk[:, :t0], t0)
+
+        # late rows [t0, S): kernel, absorbed-recast, uniform tlen = L
+        W = self.kv_b_proj.weight.view(
+            h, 2, self.qk_nope, self.kv_lora_rank)
+        w_k, w_v = W[:, 0], W[:, 1]                        # [h,256,512] each
+        q_late = q[t0:].permute(1, 0, 2, 3)                # [B,Sq,h,256]
+        kv_b = kv_lat.permute(1, 0, 2).unsqueeze(2).contiguous()  # [B,S,1,512]
+        out_late = v10_dsa_sfmla.absorbed_sfmla(
+            q_late, w_k, w_v, kv_b, topk[:, t0:],
+            self.softmax_scale, fixed_tlen=L)              # [B,Sq,h,256]
+        out_late = out_late.permute(1, 0, 2, 3).reshape(
+            sq - t0, bsz, h * self.v_head_dim).squeeze(1)  # [Sq, h*vd]
+
+        if out_early is None:
+            return out_late
+        return torch.cat([out_early, out_late], dim=0)     # [sq, h*vd]
+
+    def _sfmla_gate_rows(self, out, q, k_nope, v, topk):
+        """One-shot gate audit: worst rel over sampled LATE rows vs an
+        fp32 unabsorbed reference on the kernel's exact semantics (the
+        first-L slots — pools only, tail keys dropped by design).
+
+        out [sq, h*vd]; q [S,B,h,256]; k_nope [S,B,h,256]; v [S,B,h,vd];
+        topk [B,S,K']. Deterministic row sampling (quarters of the late
+        range); B=1. Cost: ~4 rows x L keys fp32 — negligible.
+        """
+        L = self.indexer.index_topk
+        sq = out.shape[0]
+        t0, _ = v10_dsa_sfmla.split_for_kernel(topk, L)
+        n_late = sq - t0
+        if n_late <= 0:
+            raise RuntimeError("sfmla gate: no late rows to audit")
+        rows = sorted({t0 + (n_late * i) // 4 for i in (1, 2, 3, 4)
+                       if t0 + (n_late * i) // 4 < sq})
+        k3 = k_nope[:, 0]                                  # [S, h, dq]
+        v3 = v[:, 0]                                       # [S, h, vd]
+        worst = 0.0
+        for t in rows:
+            sel = topk[0, t, :L].long()                    # [L]
+            if not bool((sel >= 0).all()):
+                raise RuntimeError(
+                    f"sfmla gate: sampled row {t} has -1 inside the "
+                    "first-L slots (split invariant broken)")
+            kg = k3.index_select(0, sel).float()           # [L, h, dq]
+            vg = v3.index_select(0, sel).float()           # [L, h, vd]
+            qg = q[t, 0].float()                           # [h, dq]
+            sc = torch.einsum('hd,lhd->hl', qg, kg) * self.softmax_scale
+            p = torch.softmax(sc, dim=-1)
+            ref = torch.einsum('hl,lhd->hd', p, vg).reshape(-1)  # [h*vd]
+            d = (out[t].float() - ref).abs().max().item()
+            worst = max(worst, d / (ref.abs().max().item() + 1e-9))
+        return worst
+
+    def _forward_chunked(self, q, k_nope, v, topk, sq):
+        """V10.5 gathered-sparse chunked path (verbatim, methodized).
+
+        Scatter-0.0-only semantics preserved WITHOUT the [B,S,sk] -inf
+        tensor (68.7GiB at S=131072): the gathered set per row = the
+        topk indices (clamped, so invalid -1 slots point at key 0)
+        PLUS an explicit key-0 column, each contributing its real
+        score — exactly the dense path's row content.
+        """
+        bsz = q.shape[1]
+        idx = topk.clamp(min=0).to(torch.long)
+        out = torch.empty(sq, self.tp_heads * self.v_head_dim,
+                          dtype=v.dtype, device=q.device)
+        CH = int(os.environ.get("GLM53_V10_ATTN_CHUNK", "512"))
+        # B=1: [S,1,h,d] -> [h,S,d] (permute views, no copies)
+        v3 = v[:, 0].permute(1, 0, 2)                     # [h, S, vd]
+        k3 = k_nope[:, 0].permute(1, 0, 2)                # [h, S, qk]
+        # V10.5-memfix (2026-11-27, 96 Arm-1 OOM at old line 398): the
+        # single-shot gather + fp32 upcast [h, ch, nk, qk] peaks at
+        # ~1.5G per transient (bf16 gather ~0.5G + fp32 cast ~1.0G) and
+        # hit the 61G die wall inside the backward recompute. Both
+        # einsums contract per-(h, c) rows — h is a pure batching axis —
+        # so slicing the gather/cast/einsum over h is BIT-IDENTICAL
+        # (same operand values, same per-element reductions) while
+        # capping the transient at HS heads instead of all H.
+        # GLM53_V10_DSA_HSLICE: heads per slice (default 1; 0 = all =
+        # legacy single-shot behavior).
+        HS = int(os.environ.get("GLM53_V10_DSA_HSLICE", "1"))
+        H = k3.shape[0]
+        HS = H if HS <= 0 else min(HS, H)
+        # V10.5-memfix-v2: wrap each chunk in a checkpoint — the einsum
+        # backward would otherwise RETAIN the fp32 kg (~1.03G/chunk at
+        # CH=512) + vg (~0.5G), which OOM'd the bwd-recompute (see
+        # _dsa_sparse_chunk docstring).
+        # GLM53_V10_DSA_RECHECKPOINT: 1 = non-reentrant (default),
+        # 2 = reentrant (fallback), 0 = off (v1 behavior).
+        # use_reentrant=False matters under mcore's outer (reentrant)
+        # checkpoint: the fwd runs with grad disabled there and the
+        # reentrant variant would refuse; nr passes through cleanly.
+        RE_CK = os.environ.get("GLM53_V10_DSA_RECHECKPOINT", "1")
+        _nr = RE_CK != "2"
+        for i0 in range(0, sq, CH):
+            sl = slice(i0, min(i0 + CH, sq))
+            if RE_CK != "0":
+                out_blk = _torch_checkpoint(
+                    _dsa_sparse_chunk, q[sl], k3, v3, idx, i0, sl.stop,
+                    HS, self.softmax_scale, v.dtype, H, self.v_head_dim,
+                    use_reentrant=_nr)
+            else:
+                out_blk = _dsa_sparse_chunk(
+                    q[sl], k3, v3, idx, i0, sl.stop, HS,
+                    self.softmax_scale, v.dtype, H, self.v_head_dim)
+            out[sl] = out_blk.permute(1, 0, 2).reshape(
+                sl.stop - sl.start, self.tp_heads * self.v_head_dim)
+        return out
 
     def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None, **kwargs):
         metadata = metadata or {}
